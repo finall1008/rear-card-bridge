@@ -115,12 +115,19 @@ fun ModuleSettingsPage(moduleId: String, onBack: () -> Unit) {
         pendingFileCallback.value = null
         callback?.onReceiveValue(if (uri != null) arrayOf(uri) else null)
     }
-    val chooseFile: (ValueCallback<Array<Uri>>, Array<String>) -> Unit = { callback, acceptTypes ->
+    val multipleFilePicker = rememberLauncherForActivityResult(ActivityResultContracts.GetMultipleContents()) { uris ->
+        val callback = pendingFileCallback.value
+        pendingFileCallback.value = null
+        callback?.onReceiveValue(uris.takeIf { it.isNotEmpty() }?.toTypedArray())
+    }
+    val chooseFile: (ValueCallback<Array<Uri>>, Array<String>, Boolean) -> Unit = { callback, acceptTypes, multiple ->
         pendingFileCallback.value?.onReceiveValue(null)
         pendingFileCallback.value = callback
         val mime = if (acceptTypes.any { it.startsWith("image/") }) "image/*"
             else acceptTypes.firstOrNull { it.isNotBlank() } ?: "*/*"
-        runCatching { filePicker.launch(mime) }.onFailure {
+        runCatching {
+            if (multiple) multipleFilePicker.launch(mime) else filePicker.launch(mime)
+        }.onFailure {
             pendingFileCallback.value = null
             callback.onReceiveValue(null)
         }
@@ -324,14 +331,18 @@ private class PopupWebViewClient : WebViewClient() {
 /** Settings-side chrome client: window.open() becomes the module-profile popup. */
 private class WebUiChromeClient(
     private val popup: PopupController,
-    private val chooseFile: (ValueCallback<Array<Uri>>, Array<String>) -> Unit,
+    private val chooseFile: (ValueCallback<Array<Uri>>, Array<String>, Boolean) -> Unit,
 ) : WebChromeClient() {
     override fun onShowFileChooser(
         view: WebView,
         filePathCallback: ValueCallback<Array<Uri>>,
         fileChooserParams: WebChromeClient.FileChooserParams,
     ): Boolean {
-        chooseFile(filePathCallback, fileChooserParams.acceptTypes ?: emptyArray())
+        chooseFile(
+            filePathCallback,
+            fileChooserParams.acceptTypes ?: emptyArray(),
+            fileChooserParams.mode == WebChromeClient.FileChooserParams.MODE_OPEN_MULTIPLE,
+        )
         return true
     }
 
