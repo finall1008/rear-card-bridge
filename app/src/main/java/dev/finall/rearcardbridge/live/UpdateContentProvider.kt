@@ -7,6 +7,8 @@ import android.net.Uri
 import android.os.Binder
 import android.os.Bundle
 import android.os.UserManager
+import dev.finall.rearcardbridge.module.BackgroundRefreshScheduler
+import dev.finall.rearcardbridge.module.ExternalDataProviders
 import dev.finall.rearcardbridge.module.ModuleInstaller
 import dev.finall.rearcardbridge.module.ModuleDowngradeException
 
@@ -18,7 +20,9 @@ class UpdateContentProvider : ContentProvider() {
         fun failure(code: String, message: String) = result.apply {
             putString("status", code); putString("message", message)
         }
-        if (method != "update_content") return failure("INVALID_INPUT", "未知方法。")
+        if (method != "update_content" && method != "notify_provider_updated") {
+            return failure("INVALID_INPUT", "未知方法。")
+        }
         if (extras?.getInt("api_version", 0) != 2) return failure("INVALID_INPUT", "后台接口要求 api_version=2。")
         val context = requireNotNull(context)
         if (!context.getSystemService(UserManager::class.java).isUserUnlocked)
@@ -28,6 +32,23 @@ class UpdateContentProvider : ContentProvider() {
         val packages = context.packageManager.getPackagesForUid(uid).orEmpty()
         if (packages.size != 1 || packages.single() != source)
             return failure("CALLER_UNKNOWN", "无法唯一确认调用者包名。")
+        if (method == "notify_provider_updated") {
+            val authority = extras.getString("authority")?.trim().orEmpty()
+            if (authority.isEmpty()) return failure("INVALID_INPUT", "缺少 authority。")
+            if (!ExternalDataProviders.isAuthorityOwnedBy(context.packageManager, authority, source)) {
+                return failure("CALLER_DENIED", "authority 不属于调用方。")
+            }
+            val token = Binder.clearCallingIdentity()
+            try {
+                BackgroundRefreshScheduler.scheduleProviderSync(context, authority)
+                return result.apply {
+                    putString("status", "ACCEPTED")
+                    putString("authority", authority)
+                }
+            } finally {
+                Binder.restoreCallingIdentity(token)
+            }
+        }
         val uri = extras.getParcelable("package_uri", Uri::class.java)
             ?: return failure("INVALID_INPUT", "缺少 package_uri。")
         if (uri.scheme != "content") return failure("INVALID_INPUT", "仅接受 content:// ZIP 文件。")

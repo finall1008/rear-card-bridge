@@ -47,7 +47,7 @@ class BackgroundModuleRunner(context: Context) {
     private val backend = ModuleBackend(context, store)
 
     /** Runs a single background refresh; throws on any failure for the service to record. */
-    suspend fun run(module: InstalledModule) {
+    suspend fun run(module: InstalledModule, triggerContext: JSONObject? = null) {
         requireNotNull(module.manifest.backgroundIntervalMinutes) { "模块未声明后台刷新入口。" }
         val scripts = withContext(Dispatchers.IO) {
             val entry = File(module.packageDir, BACKGROUND_ENTRY)
@@ -61,6 +61,7 @@ class BackgroundModuleRunner(context: Context) {
                 bridge = appContext.assets.open(BRIDGE_ASSET).bufferedReader(Charsets.UTF_8).use { it.readText() },
                 entry = entry.readText(Charsets.UTF_8),
                 snapshot = snapshot.ifEmpty { "null" },
+                context = triggerContext?.toString() ?: "null",
             )
         }
         try {
@@ -136,7 +137,8 @@ class BackgroundModuleRunner(context: Context) {
                 // safe JS literal (U+2028/2029), while JSONObject.quote always is. EvaluateJavascript
                 // keeps script text out of HTML, so "</script>" inside scripts is harmless.
                 webView.evaluateJavascript(
-                    "window.__rearCardBackgroundSnapshotText = ${JSONObject.quote(scripts.snapshot)};",
+                    "window.__rearCardBackgroundSnapshotText = ${JSONObject.quote(scripts.snapshot)};" +
+                        "window.__rearCardBackgroundContextText = ${JSONObject.quote(scripts.context)};",
                     null,
                 )
                 webView.evaluateJavascript(scripts.bridge, null)
@@ -155,7 +157,7 @@ class BackgroundModuleRunner(context: Context) {
             }
         }
 
-    private class Scripts(val bridge: String, val entry: String, val snapshot: String)
+    private class Scripts(val bridge: String, val entry: String, val snapshot: String, val context: String)
 
     companion object {
         internal const val RUN_TIMEOUT_MILLIS = 60_000L
@@ -174,8 +176,14 @@ class BackgroundModuleRunner(context: Context) {
                 done('background/main.js 未定义 async function refresh()');
                 return;
               }
+              var context = null;
               try {
-                Promise.resolve(refresh()).then(function () { done(''); },
+                if (typeof window.__rearCardBackgroundContextText === 'string' && window.__rearCardBackgroundContextText) {
+                  context = JSON.parse(window.__rearCardBackgroundContextText);
+                }
+              } catch (ignored) { context = null; }
+              try {
+                Promise.resolve(refresh(context)).then(function () { done(''); },
                   function (error) { done(error && error.message ? error.message : String(error)); });
               } catch (error) {
                 done(error && error.message ? error.message : String(error));
@@ -210,7 +218,7 @@ private class BackgroundBridge(
                     return@withContext invalidArgs()
                 }
                 val op = request.optString("op")
-                if (op == "net.request") {
+                if (op == "net.request" || op == "provider.call" || op == "provider.list") {
                     // Network requests take no local lock; a completed stop only drops the callback.
                     if (closed.get()) stopped() else execute(op, request)
                 } else {

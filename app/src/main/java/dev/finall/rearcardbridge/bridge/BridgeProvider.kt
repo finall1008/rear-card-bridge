@@ -67,7 +67,7 @@ class BridgeProvider : ContentProvider() {
                 if (id.isEmpty()) continue
                 val op = request.optString("op")
                 val args = request.optJSONObject("args")
-                if (op == "net.request") {
+                if (op == "net.request" || op == "provider.call") {
                     executor.execute {
                         val value = runCatching { backend.execute(moduleId, op, args) }
                             .getOrElse { error ->

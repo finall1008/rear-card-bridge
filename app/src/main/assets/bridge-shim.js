@@ -92,6 +92,10 @@
     net: {
       request: function (options) { return invoke('net.request', options || {}); }
     },
+    provider: {
+      list: function () { return invoke('provider.list', {}); },
+      call: function (options) { return invoke('provider.call', options || {}); }
+    },
     card: {
       onRefresh: function (fn) { if (typeof fn === 'function') refreshListeners.push(fn); },
       saveSnapshot: function (value) {

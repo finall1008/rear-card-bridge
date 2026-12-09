@@ -107,3 +107,24 @@ test('native submission failure rejects without retry', async () => {
   await assert.rejects(h.bridge.module.info(), /bridge unavailable/);
   assert.equal(h.requests.length, 1);
 });
+
+test('WebUI exposes provider discovery and call operations', async () => {
+  const h = loadBridge();
+  const list = h.bridge.provider.list();
+  assert.equal(h.requests[0].op, 'provider.list');
+  h.complete(h.requests[0].id, {
+    ok: true,
+    value: [{ packageName: 'com.t3tools.t3code.preview', authority: 'com.t3tools.t3code.preview.rear_card_provider', providerId: 't3code', label: 'T3 Code' }],
+  });
+  assert.equal((await list)[0].providerId, 't3code');
+
+  const call = h.bridge.provider.call({
+    authority: 'com.t3tools.t3code.preview.rear_card_provider',
+    method: 'get_snapshot',
+    timeoutMs: 5000,
+  });
+  assert.equal(h.requests[1].op, 'provider.call');
+  assert.equal(h.requests[1].args.method, 'get_snapshot');
+  h.complete(h.requests[1].id, { ok: true, value: { schemaVersion: 1, items: [] } });
+  assert.deepEqual(await call, { schemaVersion: 1, items: [] });
+});

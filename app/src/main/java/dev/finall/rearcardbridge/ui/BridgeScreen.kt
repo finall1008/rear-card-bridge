@@ -304,7 +304,7 @@ private fun ModuleDetailPage(state: BridgeUiState, module: ModuleInfo,
                     startAction = { Icon(MiuixIcons.GridView, contentDescription = null, modifier = Modifier.size(40.dp)) })
                 if (module.description.isNotBlank()) BasicComponent(title = "介绍", summary = module.description)
                 BasicComponent(title = "使用能力", summary = module.capabilities.joinToString("、") {
-                    when (it) { "network" -> "联网"; "storage" -> "存储"; "files" -> "文件"; else -> it }
+                    when (it) { "network" -> "联网"; "storage" -> "存储"; "files" -> "文件"; "provider" -> "外部应用数据"; else -> it }
                 }.ifBlank { "无额外能力" })
                 if (intervalMinutes == null) {
                     BasicComponent(title = "后台刷新", summary = "模块未提供后台刷新入口")

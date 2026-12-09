@@ -12,9 +12,12 @@ import kotlinx.coroutines.flow.update
 /** One deferrable job for the next due modules, with no service running between attempts. */
 object BackgroundRefreshScheduler {
     private const val JOB_ID = 1001
+    internal const val PROVIDER_SYNC_JOB_ID = 1002
     private const val PREFERENCES = "background_refresh"
     private const val ENABLED = "enabled"
     private const val DUE_AT = "due_at"
+    private const val PENDING_PROVIDER_AUTHORITIES = "pending_provider_authorities"
+    private val providerSyncLock = Any()
     private val mutableState = MutableStateFlow(BackgroundRefreshState())
     val state = mutableState.asStateFlow()
 
@@ -105,6 +108,39 @@ object BackgroundRefreshScheduler {
             publish(false, "无法安排后台刷新：${error.message ?: error.javaClass.simpleName}")
         }
     }
+
+    /** Coalesces external provider change notifications into one short-delay sync job. */
+    fun scheduleProviderSync(context: Context, authority: String) {
+        val cleanAuthority = authority.trim()
+        if (cleanAuthority.isEmpty()) return
+        synchronized(providerSyncLock) {
+            val prefs = preferences(context)
+            val updated = HashSet(prefs.getStringSet(PENDING_PROVIDER_AUTHORITIES, emptySet()).orEmpty())
+            updated.add(cleanAuthority)
+            prefs.edit().putStringSet(PENDING_PROVIDER_AUTHORITIES, updated).apply()
+        }
+        val job = JobInfo.Builder(
+            PROVIDER_SYNC_JOB_ID,
+            ComponentName(context, BackgroundRefreshService::class.java),
+        )
+            .setMinimumLatency(2_000L)
+            .setOverrideDeadline(10_000L)
+            .build()
+        runCatching { context.getSystemService(JobScheduler::class.java).schedule(job) }
+    }
+
+    internal fun takePendingProviderAuthorities(context: Context): List<String> =
+        synchronized(providerSyncLock) {
+            val prefs = preferences(context)
+            val authorities = prefs.getStringSet(PENDING_PROVIDER_AUTHORITIES, emptySet())
+                .orEmpty()
+                .filter { it.isNotBlank() }
+                .sorted()
+            if (authorities.isNotEmpty()) {
+                prefs.edit().remove(PENDING_PROVIDER_AUTHORITIES).apply()
+            }
+            authorities
+        }
 }
 
 data class BackgroundRefreshState(

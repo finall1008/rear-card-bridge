@@ -25,9 +25,9 @@ class ModuleManifestTest {
 
     @Test
     fun `valid manifest passes`() {
-        val manifest = validate(capabilities = setOf("network", "storage"))
+        val manifest = validate(capabilities = setOf("network", "storage", "provider"))
         assertEquals("dev.example.weather", manifest.id)
-        assertEquals(setOf("network", "storage"), manifest.capabilities)
+        assertEquals(setOf("network", "storage", "provider"), manifest.capabilities)
         assertFalse(manifest.hasWebui)
     }
 

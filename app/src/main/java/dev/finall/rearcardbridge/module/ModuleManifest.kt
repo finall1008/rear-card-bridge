@@ -30,7 +30,7 @@ data class ModuleManifest(
 
     companion object {
         const val API_VERSION = 2
-        val KNOWN_CAPABILITIES = setOf("network", "storage", "files")
+        val KNOWN_CAPABILITIES = setOf("network", "storage", "files", "provider")
 
         fun isValidModuleId(id: String): Boolean =
             id.matches(Regex("[A-Za-z][A-Za-z0-9._-]{0,63}"))

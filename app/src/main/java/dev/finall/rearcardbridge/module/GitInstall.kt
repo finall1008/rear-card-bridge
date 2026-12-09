@@ -8,10 +8,16 @@ import java.util.zip.ZipFile
 /**
  * Downloads public repository archives without an embedded git client.
  * Supported hosts: GitHub, GitLab, Gitee. The archive usually wraps content in one
- * top-level <repo>-<branch>/ directory; stripTopLevel removes it.
+ * top-level <repo>-<branch>/ directory; stripTopLevel removes it (and an optional
+ * module subdirectory when importing from `/tree/<branch>/<subPath>`).
  */
 object GitInstall {
-    data class GitRepo(val host: String, val archiveUrl: String, val display: String)
+    data class GitRepo(
+        val host: String,
+        val archiveUrl: String,
+        val display: String,
+        val subPath: String? = null,
+    )
 
     fun parseRepoUrl(raw: String, branch: String?): GitRepo {
         val trimmed = raw.trim()
@@ -21,6 +27,8 @@ object GitInstall {
         val owner = match.groupValues[2]
         val repo = match.groupValues[3].removeSuffix(".git")
         val urlBranch = match.groupValues[4].takeIf { it.isNotBlank() }
+        val rawSubPath = match.groupValues[5].trim()
+        val subPath = if (rawSubPath.isEmpty()) null else ModuleStore.cleanRelativePath(rawSubPath).ifEmpty { null }
         val resolvedBranch = branch?.trim()?.takeIf { it.isNotEmpty() } ?: urlBranch ?: "main"
         require(owner.isNotBlank() && repo.isNotBlank()) { "仓库地址缺少所有者或仓库名。" }
         val base = "https://$host/$owner/$repo"
@@ -30,7 +38,28 @@ object GitInstall {
             "gitee.com" -> "$base/repository/archive/$resolvedBranch.zip"
             else -> throw IllegalArgumentException("仅支持 GitHub / GitLab / Gitee 公开仓库。")
         }
-        return GitRepo(host, archive, "$host/$owner/$repo@$resolvedBranch")
+        val display = if (subPath == null) {
+            "$host/$owner/$repo@$resolvedBranch"
+        } else {
+            "$host/$owner/$repo@$resolvedBranch#$subPath"
+        }
+        return GitRepo(host, archive, display, subPath)
+    }
+
+    fun parseStoredSource(source: String): Pair<String, String?> {
+        val hashIndex = source.indexOf('#')
+        val repoPart = if (hashIndex >= 0) source.substring(0, hashIndex) else source
+        val subPath = if (hashIndex >= 0) source.substring(hashIndex + 1).takeIf { it.isNotBlank() } else null
+        val atIndex = repoPart.lastIndexOf('@')
+        val repoPath = if (atIndex >= 0) repoPart.substring(0, atIndex) else repoPart
+        val branch = if (atIndex >= 0) repoPart.substring(atIndex + 1).takeIf { it.isNotBlank() } else null
+        val url = if (subPath != null) {
+            val resolvedBranch = branch ?: "main"
+            "https://$repoPath/tree/$resolvedBranch/$subPath"
+        } else {
+            "https://$repoPath"
+        }
+        return url to branch
     }
 
     fun download(repo: GitRepo, dest: File) {
@@ -67,8 +96,11 @@ object GitInstall {
         }
     }
 
-    /** Extracts the archive, dropping a single shared top-level directory when present. */
-    fun stripTopLevel(zipFile: File, outDir: File) {
+    /** Extracts the archive, dropping a single shared top-level directory and optional [subPath]. */
+    fun stripTopLevel(zipFile: File, outDir: File, subPath: String? = null) {
+        val cleanedSubPath = subPath?.let { ModuleStore.cleanRelativePath(it).ifEmpty { null } }
+        val subPrefix = cleanedSubPath?.let { "$it/" }
+        var matchedFiles = 0
         ZipFile(zipFile).use { zip ->
             val names = zip.entries().asSequence().filter { !it.isDirectory }
                 .map { ModuleStore.cleanRelativePath(it.name) }.filter { it.isNotEmpty() }.toList()
@@ -81,6 +113,10 @@ object GitInstall {
                 var path = ModuleStore.cleanRelativePath(entry.name)
                 if (path.isEmpty()) continue
                 if (prefix != null) path = path.removePrefix("$prefix/")
+                if (subPrefix != null) {
+                    if (!path.startsWith(subPrefix)) continue
+                    path = path.removePrefix(subPrefix)
+                }
                 if (path.isEmpty()) continue
                 val target = File(outDir, path)
                 require(target.canonicalFile.path.startsWith(outDir.canonicalFile.path + File.separator)) {
@@ -90,12 +126,16 @@ object GitInstall {
                     "无法创建解压目录。"
                 }
                 zip.getInputStream(entry).use { input -> target.outputStream().use { input.copyTo(it) } }
+                matchedFiles++
             }
+        }
+        if (cleanedSubPath != null && matchedFiles == 0) {
+            throw IllegalArgumentException("仓库中未找到子目录：$cleanedSubPath")
         }
     }
 
     private const val MAX_ARCHIVE_BYTES = 64L * 1024 * 1024
     private val REPO_URL = Regex(
-        "https://([A-Za-z0-9.-]+)/([A-Za-z0-9_.-]+)/([A-Za-z0-9_.-]+?)(?:/tree/([^/?#]+))?/?(?:[?#].*)?$",
+        "https://([A-Za-z0-9.-]+)/([A-Za-z0-9_.-]+)/([A-Za-z0-9_.-]+?)(?:/(?:-/)?tree/([^/?#]+)(?:/([^?#]*))?)?/?(?:[?#].*)?$",
     )
 }

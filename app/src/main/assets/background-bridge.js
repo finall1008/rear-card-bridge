@@ -74,6 +74,10 @@
     net: {
       request: function (options) { return invoke('net.request', options || {}); }
     },
+    provider: {
+      list: function () { return invoke('provider.list', {}); },
+      call: function (options) { return invoke('provider.call', options || {}); }
+    },
     card: {
       readSnapshot: function () {
         try {

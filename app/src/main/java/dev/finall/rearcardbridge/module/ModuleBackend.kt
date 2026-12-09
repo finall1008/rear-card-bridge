@@ -31,13 +31,17 @@ class ModuleBackend(
                 op.startsWith("storage.") -> requireCapability(capabilities, "storage", op)
                 op.startsWith("files.") -> requireCapability(capabilities, "files", op)
                 op == "net.request" -> requireCapability(capabilities, "network", op)
+                op.startsWith("provider.") -> requireCapability(capabilities, "provider", op)
             }
-            val value = if (op == "net.request") {
+            val unlocked = op == "net.request" || op == "provider.call" || op == "provider.list"
+            val value = if (unlocked) {
                 executeOp(moduleId, module, op, args ?: JSONObject())
             } else synchronized(ContentOperations.lock) {
                 executeOp(moduleId, module, op, args ?: JSONObject())
             }
             ok(value)
+        } catch (error: ExternalDataProviders.ProviderCallException) {
+            error(error.code, error.message ?: "数据提供方调用失败。")
         } catch (error: SocketTimeoutException) {
             error("TIMEOUT", "网络请求超时，结果未知；请核实服务端结果，不要自动重试付费请求。")
         } catch (error: CapabilityDenied) {
@@ -128,6 +132,8 @@ class ModuleBackend(
                 true
             }
             "net.request" -> httpRequest(moduleId, args)
+            "provider.list" -> ExternalDataProviders.discoverJson(context)
+            "provider.call" -> providerCall(moduleId, args)
             "log" -> {
                 val level = args.optString("level").ifBlank { "info" }
                 val message = args.optString("message").take(1000)
@@ -230,6 +236,23 @@ class ModuleBackend(
             result.put("body", response.body.toString(Charsets.UTF_8))
         }
         return result
+    }
+
+    private fun providerCall(moduleId: String, args: JSONObject): Any? {
+        val authority = args.optString("authority")
+        val method = args.optString("method")
+        val timeoutValue = if (!args.has("timeoutMs") || args.isNull("timeoutMs")) {
+            null
+        } else {
+            val raw = args.opt("timeoutMs")
+            (raw as? Number)?.toInt() ?: throw IllegalArgumentException("timeoutMs 必须是整数。")
+        }
+        val timeout = networkTimeoutMillis(timeoutValue)
+        val payload = when (val raw = args.opt("payload")) {
+            null, JSONObject.NULL -> null
+            else -> raw
+        }
+        return ExternalDataProviders.call(context, moduleId, authority, method, payload, timeout)
     }
 
     /** Main-profile CookieManager from the worker; throws UNSUPPORTED without MULTI_PROFILE. */

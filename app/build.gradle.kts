@@ -17,8 +17,8 @@ android {
         applicationId = "dev.finall.rearcardbridge"
         minSdk = 35
         targetSdk = 35
-        versionCode = 19
-        versionName = "1.3.1"
+        versionCode = 20
+        versionName = "1.4.0"
     }
     buildFeatures { compose = true; aidl = true; buildConfig = true }
     compileOptions { sourceCompatibility = JavaVersion.VERSION_21; targetCompatibility = JavaVersion.VERSION_21 }

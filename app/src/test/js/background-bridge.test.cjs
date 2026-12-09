@@ -53,3 +53,16 @@ test('background save waits for backend acceptance and reports a failed save wit
   await assert.rejects(failed, error => error.code === 'ERROR' && error.message === 'write failed');
   assert.equal(calls.length, 2);
 });
+
+test('background exposes provider discovery and call without extra retries', async () => {
+  const { bridge, calls, context } = background(null);
+  const call = bridge.provider.call({
+    authority: 'com.t3tools.t3code.preview.rear_card_provider',
+    method: 'get_snapshot',
+  });
+  assert.equal(calls[0].op, 'provider.call');
+  assert.equal(calls[0].args.authority, 'com.t3tools.t3code.preview.rear_card_provider');
+  assert.equal(calls[0].args.method, 'get_snapshot');
+  context.__rearCardBridgeComplete(calls[0].id, { ok: true, value: { schemaVersion: 1, items: [] } });
+  assert.deepEqual(await call, { schemaVersion: 1, items: [] });
+});

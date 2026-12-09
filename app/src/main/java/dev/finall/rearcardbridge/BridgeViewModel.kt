@@ -288,9 +288,7 @@ class BridgeViewModel(application: Application) : AndroidViewModel(application) 
             ?: error("模块尚未安装。")
         val source = installed.source
         require(source != null && source != "zip") { "ZIP 安装的模块请重新选择新版 ZIP。" }
-        val (url, branch) = source.split('@').let {
-            "https://" + it[0] to it.getOrNull(1)
-        }
+        val (url, branch) = GitInstall.parseStoredSource(source)
         installModuleGitOnce(url, branch, updateOnly = true)
     }
 
@@ -304,7 +302,7 @@ class BridgeViewModel(application: Application) : AndroidViewModel(application) 
                 try {
                     check(unpacked.delete() && unpacked.mkdirs()) { "无法创建临时目录。" }
                     GitInstall.download(repo, archive)
-                    GitInstall.stripTopLevel(archive, unpacked)
+                    GitInstall.stripTopLevel(archive, unpacked, repo.subPath)
                     repackDirectory(unpacked, repacked)
                 } finally {
                     archive.delete()

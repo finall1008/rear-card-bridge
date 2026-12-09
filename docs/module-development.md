@@ -42,7 +42,7 @@ weather.zip
 | id | `^[A-Za-z][A-Za-z0-9._-]{0,63}$`，更新时按 id 识别同一模块 |
 | versionCode | 正整数；同版本可直接覆盖，低于已安装版本时须由用户在前台确认降级。覆盖安装保留配置和业务数据 |
 | apiVersion | 固定为 2 |
-| capabilities | 只允许 `network` / `storage` / `files`；声明后对应的 API 才可用 |
+| capabilities | 只允许 `network` / `storage` / `files` / `provider`；声明后对应的 API 才可用 |
 | background | 可选；`intervalMinutes` 为 ≥ 1 的整数，作为默认间隔；实际执行最短 5 分钟，用户可在模块详情单独修改。必须提供 `background/main.js`；未声明的模块不参与后台刷新 |
 
 `config` 操作（`bridge.config.*`）与日志不需要能力声明。
@@ -170,6 +170,24 @@ const res = await bridge.net.request({
 - `POST` 等带请求体时传 `body`（字符串）或 `bodyBase64`。
 - `responseType: "json"` 不存在：文本响应用 `JSON.parse(res.body)` 即可。
 - 限制：请求体 ≤ 1MB，响应 ≤ 8MB。不要在背屏上做大文件下载。
+
+### 外部数据提供方（卡片、设置页与后台刷新共用）
+
+需要 `provider` 能力。用于在本机向其他已声明 `dev.finall.rearcardbridge.action.DATA_PROVIDER` 协议的 App 读取数据或触发刷新（只可调用通过协议自动发现的 `authority`）：
+
+```js
+const providers = await bridge.provider.list();
+// [{ packageName, authority, providerId, label, versionName }]
+
+const snapshot = await bridge.provider.call({
+  authority: providers[0].authority,
+  method: "get_snapshot",
+  payload: { optional: true },
+  timeoutMs: 15000 // 可选；默认 15000，0 表示不设超时
+});
+```
+
+外部 App 也可在数据更新时调用 `content://dev.finall.rearcardbridge.update` 的 `notify_provider_updated`（传 `api_version=2` 与自身 `authority`），桥会去抖唤醒声明了 `provider` 能力与 `background` 的模块执行 `refresh({ trigger: "provider_updated", authority })`。
 
 ### 刷新联动
 
@@ -299,7 +317,7 @@ node bin/card-build.js <模块源目录> <输出.zip>
 
 ### Git 仓库安装
 
-仓库根目录放 module.json 与 card/、webroot/。用户输入仓库地址即可安装；支持 GitHub / GitLab / Gitee 公开仓库，可指定分支（地址里的 `/tree/<branch>` 或单独填写，默认 main）。仓库里的 card/ 脚本也必须是用 `tools/card-build` 编译后的纯 JS 再推送——手机上不执行构建；设置网页必须是构建产物，手机上不执行构建。
+仓库根目录放 module.json 与 card/、webroot/。用户输入仓库地址即可安装；支持 GitHub / GitLab / Gitee 公开仓库，可指定分支和子目录（例如 `https://github.com/owner/repo/tree/main/subdir`，默认分支 main）。仓库里的 card/ 脚本也必须是用 `tools/card-build` 编译后的纯 JS 再推送——手机上不执行构建；设置网页必须是构建产物，手机上不执行构建。
 
 同一 id 再次安装即覆盖；同版本可直接安装，低版本需要用户确认降级。覆盖安装保留配置与业务数据，替换包内容。
 
