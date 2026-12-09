@@ -257,7 +257,7 @@ class ModuleBackend(
 
     /** Main-profile CookieManager from the worker; throws UNSUPPORTED without MULTI_PROFILE. */
     private fun profileCookieStore(moduleId: String): ModuleHttp.CookieStore {
-        val manager = ModuleWebProfiles.cookieManager(moduleId)
+        val manager = ModuleWebProfiles.cookieManager(context, moduleId)
         return object : ModuleHttp.CookieStore {
             override fun cookiesFor(url: String): String? = manager.getCookie(url)
             override fun store(url: String, setCookies: List<String>) {

@@ -22,6 +22,7 @@ import dev.finall.rearcardbridge.module.install.InstallManager
 import dev.finall.rearcardbridge.module.install.InstallOp
 import dev.finall.rearcardbridge.module.install.InstallTask
 import dev.finall.rearcardbridge.module.install.ManagerCardAssets
+import dev.finall.rearcardbridge.module.install.shouldRemoveCardOnUninstall
 import dev.finall.rearcardbridge.root.RootCardInstaller
 import dev.finall.rearcardbridge.shizuku.ShizukuCardClient
 import dev.finall.rearcardbridge.store.CatalogModule
@@ -252,6 +253,7 @@ class BridgeViewModel(application: Application) : AndroidViewModel(application) 
             return null
         }
         val (installed, saved) = result
+        ModuleWebProfiles.clearPendingDelete(getApplication(), installed.manifest.id)
         if (updateOnly) {
             refreshModules()
             reloadActive()
@@ -355,8 +357,11 @@ class BridgeViewModel(application: Application) : AndroidViewModel(application) 
 
     fun uninstallModule(id: String) = runOperation {
         val cardId = CARD_ID_PREFIX + id
-        val hadCard = withContext(Dispatchers.IO) { installManager.cardInstalled(cardId) } ||
-            state.value.installTasks.any { it.cardId == cardId }
+        val hadCard = shouldRemoveCardOnUninstall(
+            cardInstalled = withContext(Dispatchers.IO) { installManager.cardInstalled(cardId) },
+            tasks = state.value.installTasks,
+            cardId = cardId,
+        )
         // Drop queued installs so a stale bundle cannot appear after the module is gone.
         withContext(Dispatchers.IO) { installManager.cancelPendingForCard(cardId) }
         val cardRemoved = if (hadCard) {
@@ -365,13 +370,13 @@ class BridgeViewModel(application: Application) : AndroidViewModel(application) 
             }
             dispatchCardTask(task)
         } else false
+        BackgroundRefreshScheduler.removeModule(getApplication(), id)
         withContext(Dispatchers.IO) {
             synchronized(ContentOperations.lock) {
-                val group = contentStore.group(getApplication<Application>().packageName, id)
-                ModuleWebProfiles.remove(id)
                 moduleStore.remove(id)
             }
         }
+        ModuleWebProfiles.remove(getApplication(), id)
         // A bound carrier keeps the module's resources after the group is deleted;
         // restore its original resources before dropping the binding record.
         val legacyCard = state.value.modules.firstOrNull { it.id == id }?.legacyCardId
@@ -389,7 +394,6 @@ class BridgeViewModel(application: Application) : AndroidViewModel(application) 
                 if (group != null) contentStore.removeGroup(group.id)
             }
         }
-        BackgroundRefreshScheduler.removeModule(getApplication(), id)
         refreshModules()
         if (state.value.activeModuleId == id) {
             mutableState.update { it.copy(activeModuleId = null) }

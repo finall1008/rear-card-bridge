@@ -12,6 +12,7 @@ object RootCardInstaller {
     private const val DEX_NAME = "rootagent.dex"
     private const val ROOT_CHECK_SECONDS = 5L
     private const val RELAY_SECONDS = 60L
+    internal const val RESULT_CARD_NOT_FOUND = -8
 
     fun isRootAvailable(): Boolean = try {
         val output = exec(listOf("su", "-c", "id -u"), ROOT_CHECK_SECONDS)
@@ -52,7 +53,7 @@ object RootCardInstaller {
 
     fun remove(context: Context, cardId: String, token: String): Pair<Boolean, String> = try {
         val output = runRelay(context, token, listOf("remove", cardId), RELAY_SECONDS)
-        (output.exitCode == 0 && resultCode(output.text) == 0) to output.text
+        isRemoveSuccess(output.exitCode, output.text) to output.text
     } catch (error: Exception) {
         false to (error.message ?: error.javaClass.simpleName)
     }
@@ -138,6 +139,11 @@ object RootCardInstaller {
         }
         Os.chmod(out.absolutePath, 0b100100100) // 0444
         return out
+    }
+
+    internal fun isRemoveSuccess(exitCode: Int, output: String): Boolean {
+        val code = resultCode(output)
+        return (exitCode == 0 && code == 0) || code == RESULT_CARD_NOT_FOUND
     }
 
     private fun resultCode(output: String): Int? =

@@ -323,3 +323,23 @@ class InstallManager(private val context: Context) {
         val STAGE_NAMES = arrayOf("rearScreen.mrc", "app_icon.png", "preview.png")
     }
 }
+
+internal fun shouldRemoveCardOnUninstall(
+    cardInstalled: Boolean,
+    tasks: List<InstallTask>,
+    cardId: String,
+): Boolean {
+    if (cardInstalled) return true
+    val matching = tasks.filter { it.cardId == cardId }
+    if (matching.any {
+            it.state == InstallTaskState.CLAIMED &&
+                (it.op == InstallOp.INSTALL || it.op == InstallOp.UPDATE)
+        }
+    ) {
+        return true
+    }
+    val latestSucceeded = matching
+        .filter { it.state == InstallTaskState.SUCCEEDED }
+        .maxWithOrNull(compareBy<InstallTask>({ it.updatedAt }, { it.createdAt }, { it.taskId }))
+    return latestSucceeded != null && latestSucceeded.op != InstallOp.REMOVE
+}
