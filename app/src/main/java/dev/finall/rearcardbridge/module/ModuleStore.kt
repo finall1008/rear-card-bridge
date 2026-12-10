@@ -2,6 +2,7 @@ package dev.finall.rearcardbridge.module
 
 import android.content.Context
 import android.util.AtomicFile
+import dev.finall.rearcardbridge.live.ContentOperations
 import java.io.File
 import java.io.IOException
 import java.util.zip.ZipFile
@@ -34,21 +35,26 @@ data class ModuleSnapshot(val rev: Long, val value: Any) {
  * replaced on update) and filesDir/modules/<id>/data (preserved across updates: config.json,
  * storage.json, state.json, snapshot.json and a files/ directory the module can freely use
  * through the bridge files API).
+ *
+ * All reads and writes serialize on [ContentOperations.lock] so concurrent Android
+ * [AtomicFile.openRead] calls cannot delete an in-flight `.new` temp file created by
+ * [AtomicFile.startWrite] and cause [AtomicFile.finishWrite] to silently drop updates.
  */
 class ModuleStore(context: Context) {
     private val root = File(context.filesDir, "modules")
 
-    fun list(): List<InstalledModule> {
-        val dirs = root.listFiles()?.filter { it.isDirectory } ?: return emptyList()
-        return dirs.mapNotNull { dir ->
+    fun list(): List<InstalledModule> = synchronized(ContentOperations.lock) {
+        val dirs = root.listFiles()?.filter { it.isDirectory } ?: return@synchronized emptyList()
+        dirs.mapNotNull { dir ->
             runCatching { readInstalled(dir.name) }.getOrNull()
         }.sortedBy { it.manifest.id }
     }
 
-    fun get(id: String): InstalledModule? =
+    fun get(id: String): InstalledModule? = synchronized(ContentOperations.lock) {
         if (ModuleManifest.isValidModuleId(id) && File(root, id).isDirectory) {
             runCatching { readInstalled(id) }.getOrNull()
         } else null
+    }
 
     private fun readInstalled(id: String): InstalledModule {
         val packageDir = File(File(root, id), "package")
@@ -64,79 +70,89 @@ class ModuleStore(context: Context) {
      * Validates and installs a module zip. Older versions require explicit confirmation.
      * The package directory is replaced; data/ is preserved.
      */
-    fun install(zip: File, source: String?, allowDowngrade: Boolean = false): InstalledModule {
-        ZipFile(zip).use { zipFile ->
-            val names = LinkedHashSet<String>()
-            val enumeration = zipFile.entries()
-            while (enumeration.hasMoreElements()) {
-                val entry = enumeration.nextElement()
-                if (entry.isDirectory) continue
-                val path = cleanRelativePath(entry.name)
-                require(path.isNotEmpty()) { "压缩包包含非法路径：${entry.name}" }
-                require(names.add(path)) { "压缩包内存在重复路径：$path" }
-            }
-            require("module.json" in names) { "模块缺少 module.json。" }
-            val manifest = ModuleManifest.parse(
-                zipFile.getInputStream(zipFile.getEntry("module.json")).use {
-                    it.readBytes().toString(Charsets.UTF_8)
-                },
-                names,
-            )
-            manifest.checkDowngrade(get(manifest.id)?.manifest, allowDowngrade)
-            val moduleDir = File(root, manifest.id)
-            val packageDir = File(moduleDir, "package")
-            val staging = File(root, ".install-${manifest.id}")
-            try {
-                if (staging.exists()) staging.deleteRecursively()
-                check(staging.mkdirs()) { "无法创建模块临时目录。" }
-                val iter = zipFile.entries()
-                while (iter.hasMoreElements()) {
-                    val entry = iter.nextElement()
+    fun install(zip: File, source: String?, allowDowngrade: Boolean = false): InstalledModule =
+        synchronized(ContentOperations.lock) {
+            ZipFile(zip).use { zipFile ->
+                val names = LinkedHashSet<String>()
+                val enumeration = zipFile.entries()
+                while (enumeration.hasMoreElements()) {
+                    val entry = enumeration.nextElement()
                     if (entry.isDirectory) continue
                     val path = cleanRelativePath(entry.name)
-                    if (path.isEmpty()) continue
-                    val target = File(staging, path)
-                    require(target.canonicalFile.path.startsWith(staging.canonicalFile.path + File.separator)) {
-                        "压缩包路径越界：$path"
-                    }
-                    check(target.parentFile?.isDirectory == true || target.parentFile?.mkdirs() == true) {
-                        "无法创建模块目录。"
-                    }
-                    zipFile.getInputStream(entry).use { input ->
-                        target.outputStream().use { input.copyTo(it) }
-                    }
+                    require(path.isNotEmpty()) { "压缩包包含非法路径：${entry.name}" }
+                    require(names.add(path)) { "压缩包内存在重复路径：$path" }
                 }
-                check(moduleDir.isDirectory || moduleDir.mkdirs()) { "无法创建模块目录。" }
-                if (packageDir.exists()) packageDir.deleteRecursively()
-                check(staging.renameTo(packageDir)) { "无法完成模块安装。" }
-            } finally {
-                if (staging.exists()) staging.deleteRecursively()
+                require("module.json" in names) { "模块缺少 module.json。" }
+                val manifest = ModuleManifest.parse(
+                    zipFile.getInputStream(zipFile.getEntry("module.json")).use {
+                        it.readBytes().toString(Charsets.UTF_8)
+                    },
+                    names,
+                )
+                manifest.checkDowngrade(get(manifest.id)?.manifest, allowDowngrade)
+                val moduleDir = File(root, manifest.id)
+                val packageDir = File(moduleDir, "package")
+                val staging = File(root, ".install-${manifest.id}")
+                try {
+                    if (staging.exists()) staging.deleteRecursively()
+                    check(staging.mkdirs()) { "无法创建模块临时目录。" }
+                    val iter = zipFile.entries()
+                    while (iter.hasMoreElements()) {
+                        val entry = iter.nextElement()
+                        if (entry.isDirectory) continue
+                        val path = cleanRelativePath(entry.name)
+                        if (path.isEmpty()) continue
+                        val target = File(staging, path)
+                        require(target.canonicalFile.path.startsWith(staging.canonicalFile.path + File.separator)) {
+                            "压缩包路径越界：$path"
+                        }
+                        check(target.parentFile?.isDirectory == true || target.parentFile?.mkdirs() == true) {
+                            "无法创建模块目录。"
+                        }
+                        zipFile.getInputStream(entry).use { input ->
+                            target.outputStream().use { input.copyTo(it) }
+                        }
+                    }
+                    check(moduleDir.isDirectory || moduleDir.mkdirs()) { "无法创建模块目录。" }
+                    if (packageDir.exists()) packageDir.deleteRecursively()
+                    check(staging.renameTo(packageDir)) { "无法完成模块安装。" }
+                } finally {
+                    if (staging.exists()) staging.deleteRecursively()
+                }
+                writeState(manifest.id, readState(manifest.id)
+                    .put("installedAt", System.currentTimeMillis())
+                    .put("source", source ?: JSONObject.NULL))
+                readInstalled(manifest.id)
             }
-            writeState(manifest.id, readState(manifest.id)
-                .put("installedAt", System.currentTimeMillis())
-                .put("source", source ?: JSONObject.NULL))
-            return readInstalled(manifest.id)
         }
-    }
 
-    fun remove(id: String) {
+    fun remove(id: String) = synchronized(ContentOperations.lock) {
         require(ModuleManifest.isValidModuleId(id)) { "模块 id 非法。" }
         File(root, id).deleteRecursively()
     }
 
-    fun icon(id: String): File? {
+    fun icon(id: String): File? = synchronized(ContentOperations.lock) {
         val file = File(File(File(root, id), "package"), "icon.png")
-        return if (file.isFile) file else null
+        if (file.isFile) file else null
     }
 
-    fun readConfig(id: String): JSONObject = readJson(File(dataDir(id), "config.json"))
-    fun writeConfig(id: String, config: JSONObject) {
+    fun readConfig(id: String): JSONObject = synchronized(ContentOperations.lock) {
+        readJson(File(dataDir(id), "config.json"))
+    }
+
+    fun writeConfig(id: String, config: JSONObject) = synchronized(ContentOperations.lock) {
         writeJson(File(dataDir(id), "config.json"), config)
-        writeState(id, readState(id).put("configRev", readState(id).optLong("configRev", 0L) + 1))
+        val state = readState(id)
+        writeState(id, state.put("configRev", state.optLong("configRev", 0L) + 1))
     }
 
-    fun readStorage(id: String): JSONObject = readJson(File(dataDir(id), "storage.json"))
-    fun writeStorage(id: String, storage: JSONObject) = writeJson(File(dataDir(id), "storage.json"), storage)
+    fun readStorage(id: String): JSONObject = synchronized(ContentOperations.lock) {
+        readJson(File(dataDir(id), "storage.json"))
+    }
+
+    fun writeStorage(id: String, storage: JSONObject) = synchronized(ContentOperations.lock) {
+        writeJson(File(dataDir(id), "storage.json"), storage)
+    }
 
     /**
      * The shared card display snapshot as localStorage-compatible JSON text
@@ -150,11 +166,11 @@ class ModuleStore(context: Context) {
      * file so revision and value never tear; the revision rides the live payload so a
      * running card refreshes its copy without re-running its script.
      */
-    fun readSnapshotRecord(id: String): ModuleSnapshot? {
+    fun readSnapshotRecord(id: String): ModuleSnapshot? = synchronized(ContentOperations.lock) {
         val file = File(File(root, id), "data/snapshot.json")
         val json = readJson(file)
-        if (!json.has("value")) return null
-        return ModuleSnapshot(json.optLong("rev", 0L), json.opt("value") ?: JSONObject.NULL)
+        if (!json.has("value")) return@synchronized null
+        ModuleSnapshot(json.optLong("rev", 0L), json.opt("value") ?: JSONObject.NULL)
     }
 
     /**
@@ -162,38 +178,39 @@ class ModuleStore(context: Context) {
      * the record) and returns the new revision. Only called from an explicit
      * card.saveSnapshot — nothing uploads cached card state on its own.
      */
-    fun writeSnapshot(id: String, value: Any?): Long {
+    fun writeSnapshot(id: String, value: Any?): Long = synchronized(ContentOperations.lock) {
         val previous = readSnapshotRecord(id)
         val text = ModuleSnapshot(0L, value ?: JSONObject.NULL).text
-        if (previous?.text == text) return previous.rev
+        if (previous?.text == text) return@synchronized previous.rev
         val rev = (previous?.rev ?: 0L) + 1
         writeJson(File(dataDir(id), "snapshot.json"),
             JSONObject().put("rev", rev).put("value", value ?: JSONObject.NULL))
-        return rev
+        rev
     }
 
-    fun readState(id: String): JSONObject =
+    fun readState(id: String): JSONObject = synchronized(ContentOperations.lock) {
         readJson(File(dataDir(id), "state.json")).let { state ->
             if (!state.has("configRev")) state.put("configRev", 0L)
             if (!state.has("refreshRev")) state.put("refreshRev", 0L)
             state
         }
+    }
 
-    fun bumpRefreshRev(id: String): Long {
+    fun bumpRefreshRev(id: String): Long = synchronized(ContentOperations.lock) {
         val state = readState(id)
         val next = state.optLong("refreshRev", 0L) + 1
         writeState(id, state.put("refreshRev", next))
-        return next
+        next
     }
 
-    fun filesDir(id: String): File {
+    fun filesDir(id: String): File = synchronized(ContentOperations.lock) {
         val dir = File(dataDir(id), "files")
         check(dir.isDirectory || dir.mkdirs()) { "无法创建模块文件目录。" }
-        return dir
+        dir
     }
 
     /** Resolves a module-relative path inside data/files, rejecting escapes. */
-    fun resolveInFiles(id: String, relativePath: String): File {
+    fun resolveInFiles(id: String, relativePath: String): File = synchronized(ContentOperations.lock) {
         val base = filesDir(id)
         val cleaned = cleanRelativePath(relativePath)
         val target = if (cleaned.isEmpty()) base else File(base, cleaned)
@@ -201,7 +218,7 @@ class ModuleStore(context: Context) {
             target.canonicalFile.path == base.canonicalFile.path ||
                 target.canonicalFile.path.startsWith(base.canonicalFile.path + File.separator),
         ) { "路径越界。" }
-        return target
+        target
     }
 
     private fun writeState(id: String, state: JSONObject) = writeJson(File(dataDir(id), "state.json"), state)
@@ -212,17 +229,19 @@ class ModuleStore(context: Context) {
         return dir
     }
 
-    private fun readJson(file: File): JSONObject {
+    private fun readJson(file: File): JSONObject = synchronized(ContentOperations.lock) {
         val atomic = AtomicFile(file)
-        if (!atomic.baseFile.exists()) return JSONObject()
-        return try {
+        if (!atomic.baseFile.exists() && !File(atomic.baseFile.path + ".bak").exists()) {
+            return@synchronized JSONObject()
+        }
+        try {
             atomic.openRead().use { JSONObject(it.readBytes().toString(Charsets.UTF_8)) }
         } catch (error: Exception) {
             JSONObject()
         }
     }
 
-    private fun writeJson(file: File, json: JSONObject) {
+    private fun writeJson(file: File, json: JSONObject) = synchronized(ContentOperations.lock) {
         check(file.parentFile?.isDirectory == true || file.parentFile?.mkdirs() == true) {
             "无法创建模块数据目录。"
         }

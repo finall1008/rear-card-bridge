@@ -3,6 +3,7 @@ package dev.finall.rearcardbridge.module
 import android.content.Context
 import android.util.Base64
 import android.util.Log
+import dev.finall.rearcardbridge.bridge.BridgeProvider
 import dev.finall.rearcardbridge.live.ContentOperations
 import dev.finall.rearcardbridge.live.LiveContentContract
 import dev.finall.rearcardbridge.live.LiveContentStore
@@ -24,19 +25,16 @@ class ModuleBackend(
 ) {
     fun execute(moduleId: String, op: String, args: JSONObject?): JSONObject {
         return try {
-            val module = store.get(moduleId)
-                ?: return error("MODULE_NOT_FOUND", "模块未安装：$moduleId")
-            val capabilities = module.manifest.capabilities
-            when {
-                op.startsWith("storage.") -> requireCapability(capabilities, "storage", op)
-                op.startsWith("files.") -> requireCapability(capabilities, "files", op)
-                op == "net.request" -> requireCapability(capabilities, "network", op)
-                op.startsWith("provider.") -> requireCapability(capabilities, "provider", op)
-            }
             val unlocked = op == "net.request" || op == "provider.call" || op == "provider.list"
             val value = if (unlocked) {
+                val module = synchronized(ContentOperations.lock) { store.get(moduleId) }
+                    ?: return error("MODULE_NOT_FOUND", "模块未安装：$moduleId")
+                requireOpCapability(module.manifest.capabilities, op)
                 executeOp(moduleId, module, op, args ?: JSONObject())
             } else synchronized(ContentOperations.lock) {
+                val module = store.get(moduleId)
+                    ?: return error("MODULE_NOT_FOUND", "模块未安装：$moduleId")
+                requireOpCapability(module.manifest.capabilities, op)
                 executeOp(moduleId, module, op, args ?: JSONObject())
             }
             ok(value)
@@ -75,6 +73,7 @@ class ModuleBackend(
                 val config = store.readConfig(moduleId)
                 config.put(key, args.opt("value") ?: JSONObject.NULL)
                 store.writeConfig(moduleId, config)
+                notifyBridgeResults(moduleId)
                 true
             }
             "storage.get" -> {
@@ -147,6 +146,7 @@ class ModuleBackend(
             }
             "card.requestRefresh" -> {
                 store.bumpRefreshRev(moduleId)
+                notifyBridgeResults(moduleId)
                 true
             }
             // Shared card display snapshot: same JSON value semantics as the card-side
@@ -168,6 +168,13 @@ class ModuleBackend(
             it.sourcePackage == context.packageName && it.key == moduleId
         } ?: return
         context.contentResolver.notifyChange(LiveContentContract.uri(binding.id), null)
+    }
+
+    private fun notifyBridgeResults(moduleId: String) {
+        val binding = LiveContentStore(context).bindings().firstOrNull {
+            it.sourcePackage == context.packageName && it.key == moduleId
+        } ?: return
+        context.contentResolver.notifyChange(BridgeProvider.resultsUri(binding.id), null)
     }
 
     /**
@@ -276,6 +283,15 @@ class ModuleBackend(
         val path = args.optString("path")
         require(path.isNotEmpty()) { "缺少 path。" }
         return path
+    }
+
+    private fun requireOpCapability(capabilities: Set<String>, op: String) {
+        when {
+            op.startsWith("storage.") -> requireCapability(capabilities, "storage", op)
+            op.startsWith("files.") -> requireCapability(capabilities, "files", op)
+            op == "net.request" -> requireCapability(capabilities, "network", op)
+            op.startsWith("provider.") -> requireCapability(capabilities, "provider", op)
+        }
     }
 
     private fun requireCapability(capabilities: Set<String>, capability: String, op: String) {

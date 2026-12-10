@@ -7,6 +7,7 @@ import android.database.MatrixCursor
 import android.net.Uri
 import android.os.Bundle
 import dev.finall.rearcardbridge.BuildConfig
+import dev.finall.rearcardbridge.live.ContentOperations
 import dev.finall.rearcardbridge.live.LiveContentStore
 import dev.finall.rearcardbridge.module.ModuleBackend
 import dev.finall.rearcardbridge.module.ModuleStore
@@ -108,14 +109,21 @@ class BridgeProvider : ContentProvider() {
             "未知内容地址。"
         }
         val groupId = segments[1]
-        val moduleId = moduleForGroup(context, groupId)
-            ?: throw IllegalArgumentException("分组未绑定模块。")
-        val store = ModuleStore(context)
-        val state = store.readState(moduleId)
+        val (config, configRev, refreshRev) = synchronized(ContentOperations.lock) {
+            val moduleId = moduleForGroup(context, groupId)
+                ?: throw IllegalArgumentException("分组未绑定模块。")
+            val store = ModuleStore(context)
+            val state = store.readState(moduleId)
+            Triple(
+                store.readConfig(moduleId),
+                state.optLong("configRev", 0L),
+                state.optLong("refreshRev", 0L),
+            )
+        }
         val payload = JSONObject()
-            .put("config", store.readConfig(moduleId))
-            .put("configRev", state.optLong("configRev", 0L))
-            .put("refreshRev", state.optLong("refreshRev", 0L))
+            .put("config", config)
+            .put("configRev", configRev)
+            .put("refreshRev", refreshRev)
         val results = JSONObject()
         val stored = asyncResults[groupId]
         if (stored != null) synchronized(stored) {
@@ -129,9 +137,10 @@ class BridgeProvider : ContentProvider() {
             while (iterator.hasNext() && text.length > MAX_PAYLOAD_CHARS) {
                 iterator.next(); iterator.remove()
             }
-            val trimmed = JSONObject().put("config", store.readConfig(moduleId))
-                .put("configRev", state.optLong("configRev", 0L))
-                .put("refreshRev", state.optLong("refreshRev", 0L))
+            val trimmed = JSONObject()
+                .put("config", config)
+                .put("configRev", configRev)
+                .put("refreshRev", refreshRev)
             val trimmedResults = JSONObject()
             for ((id, value) in stored) trimmedResults.put(id, value)
             text = trimmed.put("results", trimmedResults).toString()
@@ -155,13 +164,14 @@ class BridgeProvider : ContentProvider() {
     }
 
     /** A group belongs to a module only when it was created by the bridge app itself. */
-    private fun moduleForGroup(context: android.content.Context, groupId: String): String? {
-        val binding = LiveContentStore(context).bindings().firstOrNull { it.id == groupId }
-            ?: return null
-        if (binding.sourcePackage != context.packageName) return null
-        val moduleId = binding.key
-        return if (ModuleStore(context).get(moduleId) != null) moduleId else null
-    }
+    private fun moduleForGroup(context: android.content.Context, groupId: String): String? =
+        synchronized(ContentOperations.lock) {
+            val binding = LiveContentStore(context).bindings().firstOrNull { it.id == groupId }
+                ?: return@synchronized null
+            if (binding.sourcePackage != context.packageName) return@synchronized null
+            val moduleId = binding.key
+            if (ModuleStore(context).get(moduleId) != null) moduleId else null
+        }
 
     override fun getType(uri: Uri): String = "vnd.android.cursor.item/vnd.$AUTHORITY.results"
     override fun insert(uri: Uri, values: ContentValues?): Uri = throw UnsupportedOperationException("只读接口")
