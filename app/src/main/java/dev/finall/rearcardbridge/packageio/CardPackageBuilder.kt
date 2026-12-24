@@ -325,7 +325,7 @@ class CardPackageBuilder {
         <?xml version="1.0" encoding="UTF-8"?>
         <Widget version="2" frameRate="30" screenWidth="912" clearCanvas="true">
           <VariableBinders>
-            <ContentProviderBinder name="bridge_live_source" uri="${xmlAttr(contentUri)}" columns="payload" updateInterval="1">
+            <ContentProviderBinder name="bridge_live_source" uri="${xmlAttr(contentUri)}" columns="payload">
               <Variable name="bridge_live_payload" type="string" column="payload" row="0"/>
             </ContentProviderBinder>$bridgeBinders
           </VariableBinders>$bridge

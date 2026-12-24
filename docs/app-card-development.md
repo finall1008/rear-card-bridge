@@ -234,7 +234,7 @@ image.src = 'assets/logo.png';
 
 外部 App 也须提供模块格式 ZIP，前台和后台 API 2 集成见 [README](<../README.md#外部-app-导入api-2>)。后台无绑定时仍安装模块，并返回 `BINDING_REQUIRED`；不会弹页面替用户配置。
 
-`SAVED` 只说明桥已保存。`CARRIER_WRITTEN` 只说明资源已写入，`SETTINGS_OPENED` 只说明设置页已打开；没有 `APPLIED` 成功状态。背屏休眠时，执行可能延后到点亮；载体 `updateInterval="1"` 也不是端到端每秒更新的保证。
+`SAVED` 只说明桥已保存。`CARRIER_WRITTEN` 只说明资源已写入，`SETTINGS_OPENED` 只说明设置页已打开；没有 `APPLIED` 成功状态。背屏休眠时，执行可能延后到点亮；载体脚本与共享快照改为事件驱动更新，避免每秒重推大 payload。
 
 ## 8. 预览、验证与排错
 
@@ -253,6 +253,7 @@ image.src = 'assets/logo.png';
 | 数据更新了，图片仍是旧图 | 静态资源状态、是否更新载体并真正移除旧卡重新应用 |
 | 桥显示新版本，背屏仍旧画面 | 背屏是否休眠、绑定是否正确、载体是否读取并执行新 revision |
 | 多次更新后一次点击执行多次 | 是否重复注册事件、多事件族并用、旧监听是否实际清理 |
+| 日志出现 `InternalError: out of memory` 或反复卡顿 | 检查是否把整套大图库塞进 `saveSnapshot`，或是否在 RAF/定时器中每秒轮询 `readSnapshot()`（QuickJS 堆硬上限仅 8 MB） |
 
 可在开发时记录：收到事件、映射坐标、命中结果、状态变化、RAF 开始绘制。桥载体已有 `RearCardBridgeLive carrier ready`、`executed revision=...` 和 `script error revision=...` 日志；区分「保存」「执行」「屏幕显示」三步，不用一条成功日志替代全链路验证。不要记录凭据。
 
@@ -268,6 +269,7 @@ image.src = 'assets/logo.png';
 - [ ] 新版本从当前数据完整初始化，反复更新不留下重复交互或旧异步绘制。
 - [ ] 数据更新时间、空态和错误态清楚，ZIP 与日志不包含凭据。
 - [ ] 纯脚本更新与静态资源更新分别验证，休眠后再点亮 / 重新打开也能显示当前内容。
+- [ ] 常显快照控制在 200～300K 以内；翻页/轮换等轻量状态仅写小键 `localStorage` 与 `bridge.storage`，不在 RAF/定时器里每秒轮询 `readSnapshot()`。
 
 设备安装、触摸测试和系统重新应用需要用户另行授权；本指南的代码核对和网页预览不能替代真机验证。
 

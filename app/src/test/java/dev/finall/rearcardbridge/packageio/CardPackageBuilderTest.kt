@@ -169,6 +169,7 @@ class CardPackageBuilderTest {
             val binder = widget.getElementsByTagName("ContentProviderBinder").item(0) as Element
             assertEquals("content://dev.finall.rearcardbridge.live/bindings/test/current", binder.getAttribute("uri"))
             assertEquals("payload", binder.getAttribute("columns"))
+            assertEquals("", binder.getAttribute("updateInterval"))
             val canvas = widget.getElementsByTagName("JsCanvas").item(0) as Element
             assertEquals("live_card", canvas.getAttribute("name"))
             val host = canvas.getElementsByTagName("HostVar").item(0) as Element

@@ -31,7 +31,7 @@ internal object LiveCarrierRuntime {
   var ctx = canvas.getContext('2d');
   var width = g.CANVAS_W || 912, height = g.CANVAS_H || 596;
   var nativeRaf = g.requestAnimationFrame;
-  var session = null, active = null, seenRevision = -1, loadGeneration = 0;
+  var session = null, active = null, seenRevision = -1, loadGeneration = 0, lastLiveRaw = '';
 
   // Unified frame loop: exactly one native frame callback drains the async
   // queue (Promise continuations and one-shot tasks), then dispatches module
@@ -173,7 +173,7 @@ internal object LiveCarrierRuntime {
     chunks: null,
     queue: [], pending: {},
     lastRequests: [], lastAcks: [], ackIds: [], config: {}, configRev: -1, refreshRev: -1,
-    configListeners: [], refreshListeners: [],
+    configListeners: [], refreshListeners: [], snapshotListeners: [],
     // Shared snapshot state: snapshotRev is the backend revision last reflected in
     // localStorage; snapshotPending counts in-flight card.saveSnapshot submissions so a
     // payload carrying the still-older backend copy cannot clobber a fresh local write.
@@ -275,11 +275,16 @@ internal object LiveCarrierRuntime {
   function acknowledgeBatch() {
     bs.outboxBusy = false;
     if (bs.chunks) {
+      bs.chunks.parts[bs.chunks.index] = '';
       bs.chunks.index += 1;
       if (bs.chunks.index >= bs.chunks.parts.length) bs.chunks = null;
     }
-    if (!bs.chunks && bs.queue.length === 0) {
-      try { localStorage.setItem('bridge_outbox', ''); } catch (ignored) {}
+    if (!bs.chunks) {
+      bs.lastRequests = [];
+      bs.lastAcks = [];
+      if (bs.queue.length === 0) {
+        try { localStorage.setItem('bridge_outbox', ''); } catch (ignored) {}
+      }
     }
   }
   function onOutboxAck(value) {
@@ -378,6 +383,7 @@ internal object LiveCarrierRuntime {
     },
     card: {
       onRefresh: function (fn) { if (typeof fn === 'function') bs.refreshListeners.push(fn); },
+      onSnapshotChange: function (fn) { if (typeof fn === 'function') bs.snapshotListeners.push(fn); },
       requestRefresh: function () { return invoke('card.requestRefresh'); },
       // Synchronous display snapshot. The host rebuilds the JS runtime on every AOD
       // recovery and grants only one or two frames, so the first meaningful frame
@@ -429,7 +435,8 @@ internal object LiveCarrierRuntime {
   }
 
   function receive(raw) {
-    if (typeof raw !== 'string' || !raw) return;
+    if (typeof raw !== 'string' || !raw || raw === lastLiveRaw) return;
+    lastLiveRaw = raw;
     var payload;
     try { payload = JSON.parse(raw); }
     catch (error) { console.log('RearCardBridgeLive payload error: ' + String(error)); return; }
@@ -439,17 +446,31 @@ internal object LiveCarrierRuntime {
     // on the first payload the module script's readSnapshot already sees the
     // backend copy. While a local save is in flight the polled payload may still
     // carry the older backend copy, so it must not clobber the fresh local write.
+    var snapshotUpdated = false;
     if (typeof payload.snapshotRev === 'number' && payload.snapshotRev > bs.snapshotRev &&
         bs.snapshotPending === 0 && payload.snapshot !== undefined) {
+      var hadSnapshot = bs.snapshotRev >= 0;
       bs.snapshotRev = payload.snapshotRev;
       applySnapshot(payload.snapshot);
+      snapshotUpdated = hadSnapshot;
     }
-    if (payload.revision === seenRevision) return;
+    if (payload.revision === seenRevision) {
+      if (snapshotUpdated && bs.snapshotListeners.length > 0) {
+        var nextSnapshot = payload.snapshot;
+        bs.snapshotListeners.slice().forEach(function (fn) {
+          try { fn(nextSnapshot); } catch (error) { console.log('bridge snapshot listener error: ' + error); }
+        });
+      }
+      return;
+    }
     seenRevision = payload.revision;
     var generation = ++loadGeneration;
     scheduleAsync(function () {
       if (generation !== loadGeneration) return;
       stopPrevious(); clear();
+      bs.configListeners = [];
+      bs.refreshListeners = [];
+      bs.snapshotListeners = [];
       rejectPending('卡片脚本已重新加载');
       if (!payload.script) { hint('请在背屏卡片桥导入内容'); return; }
       session = { dead: false, frames: [], timers: [], events: [] };

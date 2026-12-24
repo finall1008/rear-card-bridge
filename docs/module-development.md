@@ -89,9 +89,11 @@ await bridge.storage.remove("lastWeather");
 const keys = await bridge.storage.keys();
 ```
 
-### 批量请求与同步结果体积
+### 批量请求、分片传输与同步结果体积
 
 同步操作（`storage.get`、`files.readText`、`config.*` 等）的结果会随当前批次的 `sync_results` 一次回传给卡片，宿主侧最终落在同一个 MAML HostVar 上。**不要把多个大值放进同一批请求**。
+
+从 v1.5.0 起，卡片与桥的通信已改为零 `MethodCommand` 的 `FileBinder` + `ContentProviderBinder`（兼容 HyperOS 4.0 与 HyperOS 4.1 的 `MethodCommandAllowlist`），且出站批次超过 120,000 字符时运行时会自动分片发送、桥端重组，避免单次大请求撞上 Android 1 MB Binder 上限。但**回传结果与 QuickJS 内存仍有严格约束**：
 
 实际踩过的例子：四张 912×596 的 base64 自定义背景，单张约 130～200K；卡片用 `Promise.all` 一次 `storage.get` 四页，`sync_results` 约 **706K**。桥端返回后卡片没有收到结果，同一批请求每 4 秒重发一次，背景一直保持默认，后续刷新请求也排不出去。单页约 198K 的同一批读取则正常。
 
@@ -101,7 +103,7 @@ const keys = await bridge.storage.keys();
 - 单次同步结果尽量控制在 **200K 字符以内**；超过时拆成多次请求，或只取当前需要的数据；
 - 更大的数据用 `bridge.files` 分块读写，或在快照里放缩小后的 Data URL；
 - 如果日志里看到同一批次每隔几秒重复、请求 id 不变，通常就是结果没有送达，不要在这个循环里继续堆请求；
-- 单键 `storage` 值仍有 256K 字符上限，快照有 800K 字符上限，这些限制与上面的批次体积限制是两回事。
+- 单键 `storage` 值仍有 256K 字符上限，快照有 800K 字符上限，但受限于宿主 QuickJS 8 MB 堆，见下方「息屏常显快照与 QuickJS 内存约束」。
 
 ### 模块私有文件
 
@@ -199,7 +201,7 @@ await bridge.card.requestRefresh();
 bridge.card.onRefresh(function () { refresh(); });
 ```
 
-### 息屏常显快照（卡片必做）
+### 息屏常显快照与 QuickJS 内存约束（卡片必做）
 
 系统每次从息屏恢复常显时都会重建背屏 JS 运行环境，并且只截取最初一两帧，之后就停帧。等桥接返回再画的内容不会出现在常显画面上。卡片必须在脚本同步执行阶段画出上次的内容：
 
@@ -208,20 +210,39 @@ bridge.card.onRefresh(function () { refresh(); });
 const snapshot = bridge.card.readSnapshot();   // 没有快照时返回 null
 if (snapshot) render(snapshot);
 
+// 后台或设置页更新共享快照后，事件驱动接收最新对象（无需轮询 readSnapshot）
+if (bridge.card.onSnapshotChange) {
+  bridge.card.onSnapshotChange(function (nextSnapshot) {
+    render(nextSnapshot);
+  });
+}
+
 // 拿到新数据并画完后保存
 bridge.card.saveSnapshot({ profile, images });
 ```
 
 - 卡片端仍可**同步**读取和更新本地快照：`readSnapshot()` 读取本地缓存，`saveSnapshot()` 立即更新缓存，同时异步把同一份快照提交给桥；内容变化时可 await 返回的 Promise 等待桥保存完成。桥保存的是前台和后台共用的快照，不是另一份业务存储。
 - 主屏设置页也可调用 `await bridge.card.saveSnapshot(value)`：返回 Promise，成功后快照已写入桥，再调用 `await bridge.card.requestRefresh()` 通知背屏读取新数据。设置页不提供同步 `readSnapshot()`。
-- 背屏读取脚本的同一次载体数据查询会带回最新快照；运行时在执行模块脚本之前同步更新 `localStorage`，首帧无需等待额外的 JS 桥接请求。后台保存的新快照会在宿主下次实际读取载体数据时生效，不主动唤醒背屏。
-- 值必须能被 JSON 序列化，桥端单份快照限 800K 字符；图片请缩放后再转 Data URL。内容和已存快照相同时不会重复写入。
+- 背屏载体通过事件驱动的 `ContentObserver` 接收脚本与快照更新，运行时在执行模块脚本之前同步更新 `localStorage`，首帧无需等待额外的 JS 桥接请求；运行中收到后台新快照时会直接回调 `bridge.card.onSnapshotChange(snapshot)`（传入已解析对象，不再重复反序列化 `localStorage`）。
 - **只有 Data URL 图片能赶上首帧。** 包内资源路径和本地文件路径的图片由宿主在后台线程解码，回调发生在帧之后，常显的最初一两帧等不到。
-- JS 沙箱没有同步调用桥的入口：`files.readText` 等操作的结果都要等排队的批次返回，因此异步读到的图片同样进不了首帧。首帧数据只能来自 `readSnapshot()`。
-- 上限是实测值：载体 Provider 能返回约 2M 字符的 payload，但宿主 JS 运行时在 1M 字符时报 `InternalError: out of memory`，900K 仍可解析。桥因此把快照限制在 800K，并在保存时直接报错，避免运行期才失败。
-- Data URL 图片可以放进快照，同步阶段设置的图片在常显中能正常显示；体积尽量按显示尺寸控制。
+- JS 沙箱没有同步调用桥的入口：`files.readText` 等操作的结果都要等排队的批次返回，因此异步读到的图片同样进不了首帧。首帧数据只能来自 `readSnapshot()`（或小键 `localStorage`）。
 - 快照格式由模块自己决定，脚本更新后可能读到旧格式，使用前自行校验。
-- 已有载体需要更新载体资源，并到系统背屏设置移除旧卡、重新应用一次，才能使用共享快照链路。
+
+#### QuickJS 8 MB 堆预算与快照最佳实践（实测避坑）
+
+背屏宿主（`com.xiaomi.subscreencenter`）给每张 `JsCanvas` 卡片分配的 QuickJS 堆硬上限只有 **8 MB（`8,388,608` 字节）**。虽然桥端硬限制允许到 800K 字符，但 **770K 字符的 JSON 并不只占 770 KB 内存**：
+
+- 含中文等非 ASCII 字符的字符串在 QuickJS 中按 UTF-16 存储（体积 ×2）；
+- `JSON.parse` 在 64 位 QuickJS 里会构造大量 `JSValue`（16B）、`JSObject`、`JSShape` 与属性表，对象树通常比原文本膨胀 **4～8 倍**；
+- `HostBridge` 推送 `bridge_live_payload`（包含 `script + snapshot`）与卡片当前内存态、发送中的 `saveSnapshot` 副本会短暂并存，瞬时峰值很容易冲破 8 MB 报 `InternalError: out of memory`（实测 `t3usage` 在快照 770 KB 且每秒轮询解析时连续触发 OOM）。
+
+开发规范：
+
+1. **控制快照安全区**：桥端 800K 只是兜底硬上限，**日常快照建议控制在 200～300K 字符以内**；只放首帧必须渲染的最小数据，图片按背屏实际尺寸压缩后再转 Data URL。
+2. **多图不要全量堆进快照**：如果有多张背景/壁纸，仅在快照里保留首帧真正要画的图，不要把整套高分辨率图库长期塞进大快照反复搬运。
+3. **高频轻量状态与重型快照解耦**：翻页页码、当前选中项、壁纸轮换游标等高频轻量状态（几十字节），直接用独立小键同步写原生 `localStorage`（保证翻页后立即息屏也能首帧恢复）+ `bridge.storage.set` 持久化，**严禁在每次翻页、`resume` 切图或 `visibilitychange` 息屏时调用含大图的 `bridge.card.saveSnapshot()`**。
+4. **禁止在 RAF / `setInterval` 中每秒轮询 `bridge.card.readSnapshot()`**：每次 `readSnapshot()` 都会完整 `JSON.parse` 一遍本地快照。接收后台/设置页更新请改用 `bridge.card.onSnapshotChange(fn)`，并在 `visibilitychange` 恢复或 `bridge.card.onRefresh` 时按需重读。
+5. **大快照分片代价**：v1.5.0 起超过 120K 字符的出站批次会自动分片以防触发 Android 1 MB Binder `TransactionTooLargeException`，但分片意味着多轮往返（每片约 150～250ms）与更高临时内存，因此依然要尽量精简快照体积与写入频次。
 
 ### 后台刷新入口
 
