@@ -164,11 +164,14 @@ internal object LiveCarrierRuntime {
   // Batch ids must be unique per runtime instance: bridge_outbox_ack is a MAML
   // variable that survives JS reloads, so a reused id would be accepted as a
   // stale ack and silently drop the batch until the watchdog resends it.
+  var OUTBOX_CHUNK_CHARS = 120000;
   var bs = {
     nextReq: 1, batch: 0,
     batchPrefix: 'b' + Date.now().toString(36) + '-' + Math.floor(Math.random() * 1679616).toString(36) + '-',
     reqPrefix: 'r' + Date.now().toString(36) + '-' + Math.floor(Math.random() * 1679616).toString(36) + '-',
-    outboxBusy: false, outboxSince: 0, queue: [], pending: {},
+    outboxBusy: false, outboxSince: 0, activeBatchId: '',
+    chunks: null,
+    queue: [], pending: {},
     lastRequests: [], lastAcks: [], ackIds: [], config: {}, configRev: -1, refreshRev: -1,
     configListeners: [], refreshListeners: [],
     // Shared snapshot state: snapshotRev is the backend revision last reflected in
@@ -197,29 +200,54 @@ internal object LiveCarrierRuntime {
     }
     bs.queue = [];
   }
+  function writeOutboxPayload(wireBatchId, text, requests) {
+    bs.activeBatchId = wireBatchId;
+    bs.outboxBusy = true;
+    bs.outboxSince = Date.now();
+    try {
+      localStorage.setItem('bridge_outbox', text);
+    } catch (error) {
+      bs.outboxBusy = false;
+      bs.chunks = null;
+      for (var i = 0; i < requests.length; i++) {
+        var entry = bs.pending[requests[i].id];
+        if (entry) { delete bs.pending[requests[i].id]; try { entry.reject(error); } catch (ignored) {} }
+      }
+    }
+  }
+  function sendNextChunk() {
+    var c = bs.chunks;
+    if (!c) return;
+    var wireBatchId = c.id + '#c' + c.index;
+    var frame = JSON.stringify({
+      batch: wireBatchId,
+      chunk: { id: c.id, index: c.index, total: c.parts.length, data: c.parts[c.index] }
+    });
+    writeOutboxPayload(wireBatchId, frame, bs.lastRequests);
+  }
   // Acks ride along with the next request batch; an acks-only batch is sent only
-  // from the idle timer. Otherwise every result triggered an acks-only round trip
-  // that held outboxBusy and made the module's next request wait behind it.
+  // from the idle timer. Large batches are split into Binder-safe chunks automatically.
   function pump(flushAcks) {
     if (!bridgeEnabled || bs.outboxBusy) return;
+    if (bs.chunks) { sendNextChunk(); return; }
     if (bs.queue.length === 0 && !(flushAcks && bs.ackIds.length > 0)) return;
     bs.batch += 1;
     var batchId = bs.batchPrefix + bs.batch;
     var requests = bs.queue, acks = bs.ackIds;
     bs.queue = []; bs.ackIds = [];
     bs.lastRequests = requests; bs.lastAcks = acks;
-    bs.outboxBusy = true; bs.outboxSince = Date.now();
     var outbox = JSON.stringify({
       batch: batchId, module: MODULE_ID, acks: acks, requests: requests
     });
-    try {
-      localStorage.setItem('bridge_outbox', outbox);
-    } catch (error) {
-      bs.outboxBusy = false;
-      for (var i = 0; i < requests.length; i++) {
-        var entry = bs.pending[requests[i].id];
-        if (entry) { delete bs.pending[requests[i].id]; try { entry.reject(error); } catch (ignored) {} }
+    if (outbox.length > OUTBOX_CHUNK_CHARS) {
+      var parts = [];
+      for (var pos = 0; pos < outbox.length; pos += OUTBOX_CHUNK_CHARS) {
+        parts.push(outbox.slice(pos, pos + OUTBOX_CHUNK_CHARS));
       }
+      bs.chunks = { id: batchId, parts: parts, index: 0 };
+      sendNextChunk();
+    } else {
+      writeOutboxPayload(batchId, outbox, requests);
     }
   }
   function invoke(op, args) {
@@ -243,16 +271,26 @@ internal object LiveCarrierRuntime {
     pumpScheduled = true;
     scheduleAsync(function () { pumpScheduled = false; pump(); });
   }
-  function currentBatchId() { return bs.batchPrefix + bs.batch; }
+  function currentBatchId() { return bs.activeBatchId || (bs.batchPrefix + bs.batch); }
+  function acknowledgeBatch() {
+    bs.outboxBusy = false;
+    if (bs.chunks) {
+      bs.chunks.index += 1;
+      if (bs.chunks.index >= bs.chunks.parts.length) bs.chunks = null;
+    }
+    if (!bs.chunks && bs.queue.length === 0) {
+      try { localStorage.setItem('bridge_outbox', ''); } catch (ignored) {}
+    }
+  }
   function onOutboxAck(value) {
     if (!bs.outboxBusy) return;
-    if (value === currentBatchId()) { bs.outboxBusy = false; schedulePump(); }
+    if (value === currentBatchId()) { acknowledgeBatch(); schedulePump(); }
   }
   function onSync(value) {
     if (typeof value !== 'string' || !value) return;
     var sync;
     try { sync = JSON.parse(value); } catch (error) { return; }
-    if (bs.outboxBusy && sync.batch === currentBatchId()) bs.outboxBusy = false;
+    if (bs.outboxBusy && sync.batch === currentBatchId()) acknowledgeBatch();
     applyResults(sync.results);
     schedulePump();
   }
@@ -294,6 +332,7 @@ internal object LiveCarrierRuntime {
     if (bs.outboxBusy && Date.now() - bs.outboxSince > 3000) {
       // The ack got lost (e.g. provider restarted): resend the same requests as a new batch.
       bs.outboxBusy = false;
+      bs.chunks = null;
       bs.queue = bs.lastRequests.concat(bs.queue);
       bs.ackIds = bs.lastAcks.concat(bs.ackIds);
       bs.lastRequests = []; bs.lastAcks = [];

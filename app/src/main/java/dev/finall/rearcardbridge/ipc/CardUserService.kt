@@ -2,16 +2,23 @@ package dev.finall.rearcardbridge.ipc
 
 import android.os.ParcelFileDescriptor
 import android.system.Os
+import android.util.Xml
 import java.io.BufferedInputStream
 import java.io.File
+import java.nio.file.Files
+import java.nio.file.StandardCopyOption
+import java.util.zip.ZipFile
 import java.util.zip.ZipInputStream
+import org.json.JSONArray
 import org.json.JSONObject
+import org.xmlpull.v1.XmlPullParser
 
-/** Runs as Shizuku shell; exposes only the install staging operations, never arbitrary paths or commands. */
+/** Runs as Shizuku shell; exposes only the install staging and carrier bootstrap operations. */
 class CardUserService : ICardService.Stub() {
     // Host-readable shell staging. The theme external dir is not readable by subscreencenter.
     private val stageRoot = File("/data/local/tmp/rearcard-staging")
     private val taskIdPattern = Regex("[A-Za-z0-9-]{8,64}")
+    private val cardIdPattern = Regex("[A-Za-z0-9_.-]+")
     private val stageEntryNames = setOf("rearScreen.mrc", "app_icon.png", "preview.png")
     private val carrierRoot = File(
         "/storage/emulated/0/Android/data/com.android.thememanager/files/MIUI/.ai_app")
@@ -57,7 +64,7 @@ class CardUserService : ICardService.Stub() {
 
     @Synchronized
     override fun restoreCarrier(cardId: String, backupPath: String): String = try {
-        if (!cardId.matches(Regex("[A-Za-z0-9_.-]+")) || cardId == "." || cardId == "..") {
+        if (!cardId.matches(cardIdPattern) || cardId == "." || cardId == "..") {
             throw StageException("BAD_CARD_ID", "无效卡片 ID。")
         }
         val backup = File(backupPath)
@@ -74,15 +81,112 @@ class CardUserService : ICardService.Stub() {
         try {
             backup.inputStream().use { input -> temp.outputStream().use { input.copyTo(it); it.fd.sync() } }
             Os.chmod(temp.absolutePath, 0b110100100) // 0644 for the theme host.
-            java.nio.file.Files.move(temp.toPath(), target.toPath(),
-                java.nio.file.StandardCopyOption.ATOMIC_MOVE,
-                java.nio.file.StandardCopyOption.REPLACE_EXISTING)
+            Files.move(temp.toPath(), target.toPath(),
+                StandardCopyOption.ATOMIC_MOVE,
+                StandardCopyOption.REPLACE_EXISTING)
         } finally { temp.delete() }
         stageResult(true, "OK", "载体已恢复原状。", target.canonicalPath)
     } catch (error: Exception) {
         val code = (error as? StageException)?.code ?: "ERROR"
         stageResult(false, code, error.message ?: "恢复失败。", null)
     }
+
+    @Synchronized
+    override fun listCarriers(): String {
+        val cards = JSONArray()
+        if (!carrierRoot.isDirectory) return cards.toString()
+        val rootCanonical = carrierRoot.canonicalFile
+        carrierRoot.listFiles()?.sortedBy { it.name }?.forEach { directory ->
+            if (!directory.isDirectory || !directory.name.endsWith("_extracted")) return@forEach
+            val id = directory.name.removeSuffix("_extracted")
+            if (!id.matches(cardIdPattern) || id == "." || id == "..") return@forEach
+            val dirCanonical = runCatching { directory.canonicalFile }.getOrNull() ?: return@forEach
+            if (dirCanonical.parentFile != rootCanonical) return@forEach
+            val resource = File(directory, "rearscreen")
+            if (!resource.isFile || runCatching { resource.canonicalFile.parentFile }.getOrNull() != dirCanonical) {
+                return@forEach
+            }
+            cards.put(JSONObject()
+                .put("id", id)
+                .put("title", carrierTitle(directory, id))
+                .put("canWrite", Files.isWritable(directory.toPath())))
+        }
+        return cards.toString()
+    }
+
+    @Synchronized
+    override fun writeCarrier(cardId: String, packageFd: ParcelFileDescriptor): String {
+        var streamOpened = false
+        return try {
+            if (!cardId.matches(cardIdPattern) || cardId == "." || cardId == "..") {
+                packageFd.close()
+                return stageResult(false, "BAD_CARD_ID", "无效卡片 ID。", null)
+            }
+            val dir = File(carrierRoot, cardId + "_extracted")
+            require(dir.isDirectory && dir.canonicalFile.parentFile == carrierRoot.canonicalFile) {
+                "本地卡片资源不存在。"
+            }
+            val target = File(dir, "rearscreen")
+            require(target.isFile && target.canonicalFile.parentFile == dir.canonicalFile) {
+                "未找到可写入的载体资源。"
+            }
+            require(Files.isWritable(dir.toPath())) { "载体目录不可写。" }
+            val temp = File.createTempFile(".bridge-", ".zip", dir)
+            try {
+                streamOpened = true
+                ParcelFileDescriptor.AutoCloseInputStream(packageFd).use { input ->
+                    temp.outputStream().use { input.copyTo(it); it.fd.sync() }
+                }
+                validateWidgetPackage(temp)
+                Os.chmod(temp.absolutePath, 0b110100100) // 0644 for the theme host.
+                Files.move(temp.toPath(), target.toPath(),
+                    StandardCopyOption.ATOMIC_MOVE,
+                    StandardCopyOption.REPLACE_EXISTING)
+            } finally {
+                temp.delete()
+            }
+            stageResult(true, "OK", "引导资源已写入载体。", target.canonicalPath)
+        } catch (error: Exception) {
+            if (!streamOpened) runCatching { packageFd.close() }
+            val code = (error as? StageException)?.code ?: "ERROR"
+            stageResult(false, code, error.message ?: "写入载体失败。", null)
+        }
+    }
+
+    private fun validateWidgetPackage(file: File) {
+        ZipFile(file).use { zip ->
+            val manifest = requireNotNull(zip.getEntry("manifest.xml")) { "资源包缺少 manifest.xml。" }
+            zip.getInputStream(manifest).use { stream ->
+                val parser = Xml.newPullParser()
+                parser.setInput(stream, "UTF-8")
+                var rootFound = false
+                while (parser.nextToken() != XmlPullParser.END_DOCUMENT) {
+                    require(parser.eventType != XmlPullParser.DOCDECL) { "不支持 XML 文档类型声明。" }
+                    if (parser.eventType == XmlPullParser.START_TAG && !rootFound) {
+                        require(parser.name == "Widget") { "manifest.xml 根节点必须是 Widget。" }
+                        rootFound = true
+                    }
+                }
+                require(rootFound) { "manifest.xml 为空。" }
+            }
+        }
+    }
+
+    private fun carrierTitle(directory: File, fallback: String): String = runCatching {
+        val description = File(directory, "description.xml")
+        if (!description.isFile || description.canonicalFile.parentFile != directory.canonicalFile) return@runCatching fallback
+        description.inputStream().use { stream ->
+            val parser = Xml.newPullParser()
+            parser.setInput(stream, "UTF-8")
+            while (parser.nextToken() != XmlPullParser.END_DOCUMENT) {
+                if (parser.eventType == XmlPullParser.DOCDECL) return@use fallback
+                if (parser.eventType == XmlPullParser.START_TAG && parser.name in setOf("appName", "title", "name")) {
+                    return@use parser.nextText().trim().ifBlank { fallback }
+                }
+            }
+            fallback
+        }
+    }.getOrDefault(fallback)
 
     override fun destroy() { kotlin.system.exitProcess(0) }
 

@@ -117,6 +117,36 @@
                     </IfCommand>
                     <MethodCommand class="android.os.Parcel" target="v_req" targetType="var" method="recycle"/>
                     <MethodCommand class="android.os.Parcel" target="v_res" targetType="var" method="recycle"/>
+                    <IfCommand ifCondition="and(eq(#r_insert,-6),not(eqs(@t_op,'UPDATE')))">
+                      <Consequent>
+                        <MethodCommand class="android.os.Parcel" target="r_static" targetType="var" method="obtain" return="v_req" returnType="object"/>
+                        <MethodCommand class="android.os.Parcel" target="r_static" targetType="var" method="obtain" return="v_res" returnType="object"/>
+                        <MethodCommand class="android.os.Parcel" target="v_req" targetType="var" method="writeInterfaceToken" paramTypes="java.lang.String" params="@v_desc"/>
+                        <MethodCommand class="android.os.Parcel" target="v_req" targetType="var" method="writeInt" paramTypes="int" params="1"/>
+                        <MethodCommand class="android.os.Parcel" target="v_req" targetType="var" method="writeInt" paramTypes="int" params="0"/>
+                        <MethodCommand class="android.os.Parcel" target="v_req" targetType="var" method="writeInt" paramTypes="int" params="7"/>
+                        <MethodCommand class="android.os.Parcel" target="v_req" targetType="var" method="writeInt" paramTypes="int" params="0"/>
+                        <MethodCommand class="android.os.Parcel" target="v_req" targetType="var" method="writeBundle" paramTypes="android.os.Bundle" params="'v_b'"/>
+                        <MethodCommand class="android.os.Parcel" target="v_req" targetType="var" method="writeInt" paramTypes="int" params="0"/>
+                        <MethodCommand class="android.os.Parcel" target="v_req" targetType="var" method="writeString" paramTypes="java.lang.String" params="@v_mrc"/>
+                        <MethodCommand class="android.os.Parcel" target="v_req" targetType="var" method="writeInt" paramTypes="int" params="-1"/>
+                        <MethodCommand class="android.os.Parcel" target="v_req" targetType="var" method="writeInt" paramTypes="int" params="-1"/>
+                        <MethodCommand class="android.os.Parcel" target="v_req" targetType="var" method="writeInt" paramTypes="int" params="-1"/>
+                        <MethodCommand class="android.os.IBinder" target="v_svc" targetType="var" method="transact" paramTypes="int,android.os.Parcel,android.os.Parcel,int" params="12,'v_req','v_res',0" errorVar="v_tr_err"/>
+                        <IfCommand ifCondition="eq(#v_tr_err,1)">
+                          <Consequent>
+                            <MethodCommand class="android.os.Parcel" target="v_res" targetType="var" method="readException" errorVar="v_exc"/>
+                            <IfCommand ifCondition="eq(#v_exc,1)">
+                              <Consequent>
+                                <MethodCommand class="android.os.Parcel" target="v_res" targetType="var" method="readInt" return="r_insert" returnType="number"/>
+                              </Consequent>
+                            </IfCommand>
+                          </Consequent>
+                        </IfCommand>
+                        <MethodCommand class="android.os.Parcel" target="v_req" targetType="var" method="recycle"/>
+                        <MethodCommand class="android.os.Parcel" target="v_res" targetType="var" method="recycle"/>
+                      </Consequent>
+                    </IfCommand>
                     <MethodCommand class="android.os.Parcel" target="r_static" targetType="var" method="obtain" return="v_req" returnType="object"/>
                     <MethodCommand class="android.os.Parcel" target="r_static" targetType="var" method="obtain" return="v_res" returnType="object"/>
                     <MethodCommand class="android.os.Parcel" target="v_req" targetType="var" method="writeInterfaceToken" paramTypes="java.lang.String" params="@v_desc"/>

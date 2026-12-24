@@ -42,9 +42,63 @@ class InstallManager(private val context: Context) {
 
     private fun cardIdFor(moduleId: String): String = "$CARD_ID_PREFIX$moduleId"
 
-    /** Snapshot of the last successfully installed card resources for one cardId. */
+    /** Snapshot of the last successfully installed standalone card resources for one cardId. */
     private fun installedBundle(cardId: String): File =
         File(context.filesDir, "install/installed-$cardId.zip")
+
+    /** Snapshot of the last rearScreen.mrc written directly into a local AI carrier via Shizuku. */
+    private fun installedCarrierPackage(moduleId: String): File =
+        File(context.filesDir, "install/carrier-$moduleId.mrc")
+
+    /**
+     * Builds the module's rearScreen.mrc package into [output] and returns its content revision.
+     */
+    fun buildCarrierPackage(moduleId: String, output: File): Long {
+        val module = modules.get(moduleId) ?: throw IllegalArgumentException("模块不存在：$moduleId")
+        val cardDir = File(module.packageDir, "card")
+        require(cardDir.isDirectory) { "模块缺少 card/ 目录。" }
+        val outputDir = File(context.cacheDir, "install/${module.manifest.id}")
+        check(outputDir.isDirectory || outputDir.mkdirs()) { "无法创建安装缓存目录。" }
+        val packed = File(outputDir, "card.zip")
+        val group = content.createGroup(context.packageName, module.manifest.id)
+        val revision = content.current(group.id)?.revision ?: module.manifest.versionCode
+        try {
+            val archive = content.archive(group.id) ?: packed.also { packDirectory(cardDir, it) }
+            builder.buildLiveCarrier(
+                archive, output, cardIdFor(moduleId),
+                LiveContentContract.uri(group.id).toString(),
+                bridgeGroupId = group.id, bridgeModuleId = module.manifest.id,
+            )
+        } finally {
+            packed.delete()
+        }
+        return revision
+    }
+
+    fun recordCarrierInstall(moduleId: String, mrc: File) {
+        val dest = installedCarrierPackage(moduleId)
+        val parent = dest.parentFile ?: return
+        if (!parent.isDirectory) parent.mkdirs()
+        mrc.copyTo(dest, overwrite = true)
+    }
+
+    fun clearCarrierInstall(moduleId: String) {
+        installedCarrierPackage(moduleId).delete()
+    }
+
+    fun carrierNeedsUpdate(moduleId: String): Boolean? {
+        val installed = installedCarrierPackage(moduleId)
+        if (!installed.isFile) return null
+        val fresh = File(context.cacheDir, "install/carrier-diff-$moduleId.mrc")
+        return try {
+            buildCarrierPackage(moduleId, fresh)
+            !sameZipContent(fresh.readBytes(), installed.readBytes())
+        } catch (_: Exception) {
+            null
+        } finally {
+            fresh.delete()
+        }
+    }
 
     /**
      * Builds the staging ZIP for [moduleId] into [output]; the task id is only the file
@@ -52,24 +106,10 @@ class InstallManager(private val context: Context) {
      */
     private fun buildStageBundle(moduleId: String, output: File): Long {
         val module = modules.get(moduleId) ?: throw IllegalArgumentException("模块不存在：$moduleId")
-        val cardDir = File(module.packageDir, "card")
-        require(cardDir.isDirectory) { "模块缺少 card/ 目录。" }
         val outputDir = File(context.cacheDir, "install/${module.manifest.id}")
         check(outputDir.isDirectory || outputDir.mkdirs()) { "无法创建安装缓存目录。" }
-        val packed = File(outputDir, "card.zip")
         val mrc = File(outputDir, "rearScreen.mrc")
-        val group = content.createGroup(context.packageName, module.manifest.id)
-        val revision = content.current(group.id)?.revision ?: module.manifest.versionCode
-        try {
-            val archive = content.archive(group.id) ?: packed.also { packDirectory(cardDir, it) }
-            builder.buildLiveCarrier(
-                archive, mrc, cardIdFor(moduleId),
-                LiveContentContract.uri(group.id).toString(),
-                bridgeGroupId = group.id, bridgeModuleId = module.manifest.id,
-            )
-        } finally {
-            packed.delete()
-        }
+        val revision = buildCarrierPackage(moduleId, mrc)
         packStageBundle(mrc, File(module.packageDir, "icon.png"), File(module.packageDir, "preview.png"), output)
         return revision
     }
@@ -104,6 +144,31 @@ class InstallManager(private val context: Context) {
             refresh()
             throw if (error is IllegalStateException) error
                 else IllegalStateException("无法生成安装暂存包：${error.message ?: error.javaClass.simpleName}", error)
+        }
+        refresh()
+        return task
+    }
+
+    /** Packs the relay manager card assets into a staging ZIP and queues a bootstrap INSTALL task. */
+    fun submitManagerInstall(mrc: File, icon: File, preview: File, revision: Long): InstallTask {
+        cancelPendingForCard(MANAGER_CARD_ID)
+        val task = tasks.create(
+            op = InstallOp.INSTALL,
+            groupId = MANAGER_CARD_ID,
+            cardId = MANAGER_CARD_ID,
+            cardName = MANAGER_CARD_NAME,
+            resourceRevision = revision,
+            stagingPath = null,
+        )
+        val bundle = stagingBundle(task.taskId)
+        try {
+            packStageBundle(mrc, icon, preview, bundle)
+        } catch (error: Exception) {
+            runCatching { tasks.clear(task.taskId) }
+            bundle.delete()
+            refresh()
+            throw if (error is IllegalStateException) error
+                else IllegalStateException("无法生成管理器卡暂存包：${error.message ?: error.javaClass.simpleName}", error)
         }
         refresh()
         return task
@@ -291,6 +356,10 @@ class InstallManager(private val context: Context) {
                 val before = previous.firstOrNull { it.taskId == task.taskId }?.state
                 val finished = task.state == InstallTaskState.SUCCEEDED || task.state == InstallTaskState.FAILED
                 if (finished) {
+                    if (task.cardId == MANAGER_CARD_ID) {
+                        discardStageBundle(task.taskId)
+                        continue
+                    }
                     if (before == task.state) {
                         // Backfill: succeeded before snapshot support existed but the zip survived.
                         if (task.state == InstallTaskState.SUCCEEDED &&
@@ -317,12 +386,23 @@ class InstallManager(private val context: Context) {
         mutableTasks.value = current
     }
 
-    private companion object {
-        const val POLL_MS = 1_000L
+    companion object {
+        private const val POLL_MS = 1_000L
         const val CARD_ID_PREFIX = "finall-card-"
-        val STAGE_NAMES = arrayOf("rearScreen.mrc", "app_icon.png", "preview.png")
+        const val MANAGER_CARD_ID = "dev.finall.rearcardbridge.manager"
+        const val MANAGER_CARD_NAME = "RearCard 安装管理器"
+        const val MANAGER_REVISION = 1L
+        const val PREFS_NAME = "rearcard"
+        const val PREF_MANAGER_INSTALLED = "manager_card_installed"
+        private val STAGE_NAMES = arrayOf("rearScreen.mrc", "app_icon.png", "preview.png")
     }
 }
+
+internal fun isManagerCardConfirmedByTasks(tasks: List<InstallTask>): Boolean =
+    tasks.any {
+        it.cardId == InstallManager.MANAGER_CARD_ID &&
+            (it.state == InstallTaskState.SUCCEEDED || it.resultCode == "INSERT_-6")
+    }
 
 internal fun shouldRemoveCardOnUninstall(
     cardInstalled: Boolean,

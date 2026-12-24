@@ -9,12 +9,14 @@ import android.os.ParcelFileDescriptor
 import dev.finall.rearcardbridge.BuildConfig
 import dev.finall.rearcardbridge.ipc.CardUserService
 import dev.finall.rearcardbridge.ipc.ICardService
+import dev.finall.rearcardbridge.model.LocalCarrier
 import dev.finall.rearcardbridge.model.OperationResult
 import dev.finall.rearcardbridge.model.ShizukuState
 import dev.finall.rearcardbridge.model.ShizukuStatus
 import java.io.File
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.asStateFlow
+import org.json.JSONArray
 import org.json.JSONObject
 import rikka.shizuku.Shizuku
 
@@ -106,6 +108,24 @@ class ShizukuCardClient(context: Context) {
         val json = JSONObject(requireService().restoreCarrier(cardId, backupFile.absolutePath))
         return OperationResult(json.getBoolean("success"), json.getString("code"), json.getString("message"))
     }
+    fun listCarriers(): List<LocalCarrier> {
+        val array = JSONArray(requireService().listCarriers())
+        return buildList(array.length()) {
+            for (index in 0 until array.length()) {
+                val item = array.getJSONObject(index)
+                add(LocalCarrier(
+                    id = item.getString("id"),
+                    title = item.getString("title"),
+                    canWrite = item.optBoolean("canWrite", false),
+                ))
+            }
+        }
+    }
+    fun writeCarrier(cardId: String, packageFile: File): OperationResult =
+        ParcelFileDescriptor.open(packageFile, ParcelFileDescriptor.MODE_READ_ONLY).use { descriptor ->
+            val json = JSONObject(requireService().writeCarrier(cardId, descriptor))
+            OperationResult(json.getBoolean("success"), json.getString("code"), json.getString("message"))
+        }
     private fun parseStage(value: String): Pair<OperationResult, String?> {
         val json = JSONObject(value)
         val path = if (!json.has("path") || json.isNull("path")) null else json.getString("path").ifBlank { null }

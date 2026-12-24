@@ -12,6 +12,7 @@ object RootCardInstaller {
     private const val DEX_NAME = "rootagent.dex"
     private const val ROOT_CHECK_SECONDS = 5L
     private const val RELAY_SECONDS = 60L
+    internal const val RESULT_ALREADY_EXISTS = -6
     internal const val RESULT_CARD_NOT_FOUND = -8
 
     fun isRootAvailable(): Boolean = try {
@@ -145,6 +146,9 @@ object RootCardInstaller {
         val code = resultCode(output)
         return (exitCode == 0 && code == 0) || code == RESULT_CARD_NOT_FOUND
     }
+
+    internal fun isAlreadyExists(output: String): Boolean =
+        resultCode(output) == RESULT_ALREADY_EXISTS
 
     private fun resultCode(output: String): Int? =
         output.lineSequence()

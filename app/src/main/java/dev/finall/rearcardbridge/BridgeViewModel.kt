@@ -9,6 +9,7 @@ import dev.finall.rearcardbridge.live.ContentOperations
 import dev.finall.rearcardbridge.live.LiveContentStore
 import dev.finall.rearcardbridge.model.BridgeUiState
 import dev.finall.rearcardbridge.model.InstallMode
+import dev.finall.rearcardbridge.model.LocalCarrier
 import dev.finall.rearcardbridge.model.ModuleInfo
 import dev.finall.rearcardbridge.model.OperationResult
 import dev.finall.rearcardbridge.model.ShizukuStatus
@@ -21,7 +22,7 @@ import dev.finall.rearcardbridge.module.ModuleWebProfiles
 import dev.finall.rearcardbridge.module.install.InstallManager
 import dev.finall.rearcardbridge.module.install.InstallOp
 import dev.finall.rearcardbridge.module.install.InstallTask
-import dev.finall.rearcardbridge.module.install.ManagerCardAssets
+import dev.finall.rearcardbridge.module.install.isManagerCardConfirmedByTasks
 import dev.finall.rearcardbridge.module.install.shouldRemoveCardOnUninstall
 import dev.finall.rearcardbridge.root.RootCardInstaller
 import dev.finall.rearcardbridge.shizuku.ShizukuCardClient
@@ -87,7 +88,17 @@ class BridgeViewModel(application: Application) : AndroidViewModel(application) 
                     } ?: false
                 }
                 previous = tasks
-                mutableState.update { it.copy(installTasks = tasks) }
+                val managerConfirmed = prefs.getBoolean(PREF_MANAGER_INSTALLED, false) ||
+                    isManagerCardConfirmedByTasks(tasks)
+                if (managerConfirmed && !prefs.getBoolean(PREF_MANAGER_INSTALLED, false)) {
+                    prefs.edit().putBoolean(PREF_MANAGER_INSTALLED, true).apply()
+                }
+                mutableState.update {
+                    it.copy(
+                        installTasks = tasks,
+                        managerCardInstalled = it.managerCardInstalled || managerConfirmed,
+                    )
+                }
                 // The card may have been removed outside the app (the local snapshot
                 // only tracks what this device installed). A failed UPDATE is
                 // resubmitted as a fresh INSTALL unless a task for that card
@@ -123,6 +134,10 @@ class BridgeViewModel(application: Application) : AndroidViewModel(application) 
 
     fun authorize() { client.requestPermission(); client.connect() }
     fun dismissError() { mutableState.update { it.copy(error = null) } }
+    fun dismissNotice() { mutableState.update { it.copy(noticeTitle = null, notice = null) } }
+    fun dismissCarrierPicker() {
+        mutableState.update { it.copy(carrierPickerModuleId = null) }
+    }
     fun rejectInput(message: String) { mutableState.update { it.copy(error = message) } }
 
     /** All incoming zips are module packages; the legacy per-source groups flow is gone. */
@@ -157,8 +172,8 @@ class BridgeViewModel(application: Application) : AndroidViewModel(application) 
                 author = manifest.author, capabilities = manifest.capabilities,
                 hasWebui = manifest.hasWebui, source = installed.source,
                 groupId = group?.id,
-                legacyCardId = group?.cardId,
-                legacyCardTitle = group?.cardTitle,
+                carrierCardId = group?.cardId,
+                carrierCardTitle = group?.cardTitle,
                 backgroundIntervalMinutes = manifest.backgroundIntervalMinutes).let(::withBackgroundSchedule)
         }) }
         BackgroundRefreshScheduler.schedule(getApplication(), modules)
@@ -224,9 +239,16 @@ class BridgeViewModel(application: Application) : AndroidViewModel(application) 
         try {
             withContext(Dispatchers.IO) { ModuleCatalogRepository.download(module, file) }
             val installedId = installPreparedModule(file, source = "zip")
-            // When the module was kept (no downgrade pending), immediately install the card.
             if (installedId != null && pendingModuleInstall == null) {
-                submitAndDispatch(installedId, update = false)
+                when (state.value.installMode) {
+                    InstallMode.ROOT -> submitAndDispatch(installedId, update = false)
+                    InstallMode.SHIZUKU -> if (state.value.shizuku.status == ShizukuStatus.READY) {
+                        val carriers = withContext(Dispatchers.IO) { client.listCarriers() }
+                        mutableState.update {
+                            it.copy(carrierPickerModuleId = installedId, carrierPickerCandidates = carriers)
+                        }
+                    }
+                }
             }
         } finally {
             if (pendingModuleInstall?.file != file) file.delete()
@@ -364,7 +386,7 @@ class BridgeViewModel(application: Application) : AndroidViewModel(application) 
         )
         // Drop queued installs so a stale bundle cannot appear after the module is gone.
         withContext(Dispatchers.IO) { installManager.cancelPendingForCard(cardId) }
-        val cardRemoved = if (hadCard) {
+        val cardRemoved = if (hadCard && state.value.installMode == InstallMode.ROOT) {
             val task = withContext(Dispatchers.IO) {
                 synchronized(ContentOperations.lock) { installManager.removeCard(cardId) }
             }
@@ -374,19 +396,15 @@ class BridgeViewModel(application: Application) : AndroidViewModel(application) 
         withContext(Dispatchers.IO) {
             synchronized(ContentOperations.lock) {
                 moduleStore.remove(id)
+                installManager.clearCarrierInstall(id)
             }
         }
         ModuleWebProfiles.remove(getApplication(), id)
-        // A bound carrier keeps the module's resources after the group is deleted;
-        // restore its original resources before dropping the binding record.
-        val legacyCard = state.value.modules.firstOrNull { it.id == id }?.legacyCardId
-        if (legacyCard != null) {
-            if (restoreCarrierIfPossible(legacyCard)) {
-                withContext(Dispatchers.IO) { contentStore.unbindCard(legacyCard) }
-            } else {
-                mutableState.update { it.copy(error =
-                    "模块已卸载，但载体「$legacyCard」的原始资源未能自动恢复。") }
-            }
+        val boundCarrier = state.value.modules.firstOrNull { it.id == id }?.carrierCardId
+        if (boundCarrier != null) {
+            val backup = carrierBackupFile(boundCarrier)
+            if (backup.isFile) restoreCarrierIfPossible(boundCarrier)
+            withContext(Dispatchers.IO) { contentStore.unbindCard(boundCarrier) }
         }
         withContext(Dispatchers.IO) {
             synchronized(ContentOperations.lock) {
@@ -400,7 +418,11 @@ class BridgeViewModel(application: Application) : AndroidViewModel(application) 
             reloadActive()
         }
         mutableState.update {
-            it.copy(status = if (cardRemoved) "模块已卸载，卡片移除任务已下发。" else "模块已卸载。")
+            it.copy(status = when {
+                cardRemoved -> "模块已卸载，独立背屏卡已移除。"
+                boundCarrier != null -> "模块已卸载。如该载体仍在背屏显示，可在系统背屏设置中移除。"
+                else -> "模块已卸载。"
+            })
         }
     }
 
@@ -468,9 +490,16 @@ class BridgeViewModel(application: Application) : AndroidViewModel(application) 
     }
 
     private suspend fun dispatchRelay(task: InstallTask): Boolean {
-        if (!state.value.managerCardInstalled) {
+        val managerInstalled = state.value.managerCardInstalled ||
+            prefs.getBoolean(PREF_MANAGER_INSTALLED, false) ||
+            isManagerCardConfirmedByTasks(state.value.installTasks)
+        if (managerInstalled && !state.value.managerCardInstalled) {
+            prefs.edit().putBoolean(PREF_MANAGER_INSTALLED, true).apply()
+            mutableState.update { it.copy(managerCardInstalled = true) }
+        }
+        if (!managerInstalled) {
             cancelDispatch(task, "NO_MANAGER",
-                "安装失败：管理器卡未安装。请先在「设置与关于」安装管理器卡。")
+                "安装失败：管理器卡未安装。请先在「设置与关于」点击「安装管理器卡到背屏」（支持 root 直装或无 root 的 Shizuku 载体一次性引导）。")
             return false
         }
         if (state.value.shizuku.status != ShizukuStatus.READY) {
@@ -530,59 +559,122 @@ class BridgeViewModel(application: Application) : AndroidViewModel(application) 
                     themeMagicDir(task.cardId), task.resourceRevision, relayToken(), before,
                 )
             } else {
-                RootCardInstaller.install(
+                val installed = RootCardInstaller.install(
                     getApplication(), task.cardId, task.cardName,
                     File(dir, "rearScreen.mrc"), File(dir, "app_icon.png"), File(dir, "preview.png"),
                     themeMagicDir(task.cardId), task.resourceRevision, relayToken(), before + 1,
                 )
+                if (!installed.first && RootCardInstaller.isAlreadyExists(installed.second)) {
+                    RootCardInstaller.update(
+                        getApplication(), task.cardId, task.cardName,
+                        File(dir, "rearScreen.mrc"), File(dir, "app_icon.png"), File(dir, "preview.png"),
+                        themeMagicDir(task.cardId), task.resourceRevision, relayToken(), before,
+                    )
+                } else {
+                    installed
+                }
             }
         } finally {
             dir.deleteRecursively()
         }
     }
 
-    /** Root-only bootstrap: writes the relay manager card itself as a standalone card. */
-    fun installManagerCard() = runOperation {
-        val application = getApplication<Application>()
-        val rootReady = withContext(Dispatchers.IO) { RootCardInstaller.isRootAvailable() }
-        if (!rootReady) {
-            recordResult(OperationResult(false, "NO_ROOT", "安装管理器卡需要 root 权限。"))
+    fun openCarrierPicker(moduleId: String) = runOperation {
+        if (state.value.shizuku.status != ShizukuStatus.READY) {
+            recordResult(OperationResult(false, "NO_SHIZUKU",
+                "Shizuku 未连接，请先在「设置与关于」启动并授权 Shizuku。"))
             return@runOperation
         }
-        val outcome = withContext(Dispatchers.IO) {
-            val dir = File(application.cacheDir, "install/manager")
-            try {
-                ManagerCardAssets.writeTo(application, dir)
-                val (ok, out) = RootCardInstaller.count(application, relayToken())
-                val before = out.lineSequence()
-                    .firstOrNull { it.startsWith("RESULT=") }?.removePrefix("RESULT=")?.trim()?.toIntOrNull()
-                require(ok && before != null) { "无法读取卡片数量：$out" }
-                RootCardInstaller.install(
-                    application, MANAGER_CARD_ID, "RearCard 安装管理器",
-                    File(dir, "rearScreen.mrc"), File(dir, "app_icon.png"), File(dir, "preview.png"),
-                    themeMagicDir(MANAGER_CARD_ID), MANAGER_REVISION, relayToken(), before + 1,
-                )
-            } finally {
-                dir.deleteRecursively()
-            }
-        }
-        if (outcome.first) {
-            prefs.edit().putBoolean(PREF_MANAGER_INSTALLED, true).apply()
-            mutableState.update { it.copy(managerCardInstalled = true) }
-            recordResult(OperationResult(true, "MANAGER_INSTALLED",
-                "安装管理器已插入背屏列表，打开它即可执行队列中的安装。"))
-        } else {
-            recordResult(OperationResult(false, "MANAGER_FAILED", outcome.second))
+        val carriers = withContext(Dispatchers.IO) { client.listCarriers() }
+        mutableState.update {
+            it.copy(carrierPickerModuleId = moduleId, carrierPickerCandidates = carriers)
         }
     }
 
+    fun refreshCarrierPickerCandidates() = runOperation {
+        val targetModuleId = state.value.carrierPickerModuleId ?: return@runOperation
+        if (state.value.shizuku.status != ShizukuStatus.READY) {
+            recordResult(OperationResult(false, "NO_SHIZUKU", "Shizuku 未连接，无法扫描本地卡片资源。"))
+            return@runOperation
+        }
+        val carriers = withContext(Dispatchers.IO) { client.listCarriers() }
+        mutableState.update {
+            it.copy(carrierPickerModuleId = targetModuleId, carrierPickerCandidates = carriers)
+        }
+    }
+
+    /** Writes [moduleId] directly into its currently bound carrier, or opens the picker if unavailable. */
+    fun updateBoundCarrier(moduleId: String) = runOperation {
+        if (state.value.shizuku.status != ShizukuStatus.READY) {
+            recordResult(OperationResult(false, "NO_SHIZUKU",
+                "Shizuku 未连接，请先在「设置与关于」启动并授权 Shizuku。"))
+            return@runOperation
+        }
+        val boundId = state.value.modules.firstOrNull { it.id == moduleId }?.carrierCardId
+        val carriers = withContext(Dispatchers.IO) { client.listCarriers() }
+        val bound = boundId?.let { id -> carriers.firstOrNull { it.id == id && it.canWrite } }
+        if (bound == null) {
+            mutableState.update {
+                it.copy(carrierPickerModuleId = moduleId, carrierPickerCandidates = carriers)
+            }
+            return@runOperation
+        }
+        writeModuleToCarrierInternal(moduleId, bound)
+    }
+
+    /** Writes [moduleId] directly into one user-selected local AI carrier via Shizuku (no backup). */
+    fun writeModuleToCarrier(moduleId: String, carrier: LocalCarrier) = runOperation {
+        writeModuleToCarrierInternal(moduleId, carrier)
+    }
+
+    private suspend fun writeModuleToCarrierInternal(moduleId: String, carrier: LocalCarrier) {
+        val application = getApplication<Application>()
+        if (state.value.shizuku.status != ShizukuStatus.READY) {
+            recordResult(OperationResult(false, "NO_SHIZUKU", "Shizuku 未连接，无法写入载体。"))
+            return
+        }
+        require(carrier.canWrite) { "所选载体「${carrier.title}」当前不可写。" }
+        val tempMrc = File(application.cacheDir, "install/carrier-write-$moduleId.mrc")
+        val moduleName = withContext(Dispatchers.IO) {
+            val module = moduleStore.get(moduleId) ?: error("模块不存在。")
+            synchronized(ContentOperations.lock) {
+                installManager.buildCarrierPackage(moduleId, tempMrc)
+            }
+            val writeResult = client.writeCarrier(carrier.id, tempMrc)
+            if (!writeResult.success) error(writeResult.message)
+            synchronized(ContentOperations.lock) {
+                val group = contentStore.createGroup(application.packageName, moduleId)
+                contentStore.bindCard(group.id, carrier.id, carrier.title)
+                installManager.recordCarrierInstall(moduleId, tempMrc)
+            }
+            module.manifest.name
+        }
+        tempMrc.delete()
+        refreshModules()
+        mutableState.update {
+            it.copy(
+                carrierPickerModuleId = null,
+                noticeTitle = "载体资源已写入",
+                notice = "已将「$moduleName」直接写入载体「${carrier.title}」（未备份原资源）。请按以下步骤在系统背屏生效：\n\n" +
+                    "1. 打开系统「设置 → 妙享背屏 → AI生成应用卡 → ${carrier.title}」\n" +
+                    "2. 若当前已添加到背屏，先点击「移除」，再重新打开并点击「应用」\n" +
+                    "3. 点亮背屏打开「${carrier.title}」即可使用\n\n" +
+                    "后续模块脚本、配置与数据更新会自动生效，无需重复写入载体。",
+                status = "已将「$moduleName」写入载体「${carrier.title}」。",
+            )
+        }
+        onOperationResult?.invoke(OperationResult(true, "CARRIER_WRITTEN",
+            "已写入载体「${carrier.title}」。"), carrier.id)
+    }
+
     private companion object {
-        const val MANAGER_CARD_ID = "dev.finall.rearcardbridge.manager"
-        const val MANAGER_REVISION = 1L
-        const val CARD_ID_PREFIX = "finall-card-"
-        const val PREFS = "rearcard"
+        const val MANAGER_CARD_ID = InstallManager.MANAGER_CARD_ID
+        const val MANAGER_CARD_NAME = InstallManager.MANAGER_CARD_NAME
+        const val MANAGER_REVISION = InstallManager.MANAGER_REVISION
+        const val CARD_ID_PREFIX = InstallManager.CARD_ID_PREFIX
+        const val PREFS = InstallManager.PREFS_NAME
         const val PREF_INSTALL_MODE = "install_mode"
-        const val PREF_MANAGER_INSTALLED = "manager_card_installed"
+        const val PREF_MANAGER_INSTALLED = InstallManager.PREF_MANAGER_INSTALLED
     }
 
     /** Recomputes cardInstalled for every module and cardNeedsUpdate where a snapshot exists. */
@@ -602,40 +694,38 @@ class BridgeViewModel(application: Application) : AndroidViewModel(application) 
         val modules = state.value.modules.map { module ->
             val cardId = CARD_ID_PREFIX + module.id
             val installed = withContext(Dispatchers.IO) { installManager.cardInstalled(cardId) }
+            val carrierUpdate = if (module.carrierCardId != null) {
+                withContext(Dispatchers.IO) { installManager.carrierNeedsUpdate(module.id) }
+            } else null
             module.copy(
                 cardInstalled = installed,
                 cardNeedsUpdate = if (installed)
                     withContext(Dispatchers.IO) { installManager.cardNeedsUpdate(module.id) } else null,
+                carrierNeedsUpdate = carrierUpdate,
             )
         }
-        mutableState.update { it.copy(modules = modules) }
-        // Migration tail: a module still bound to a legacy carrier whose standalone
-        // card is now installed gets its carrier resources restored and the binding
-        // cleared. Content groups (and thus user data) are untouched.
-        modules.filter { it.cardInstalled && it.legacyCardId != null }.forEach { module ->
-            val carrierId = module.legacyCardId ?: return@forEach
-            if (!migratedCarriers.add(carrierId)) return@forEach
-            if (restoreCarrierIfPossible(carrierId)) {
-                withContext(Dispatchers.IO) { contentStore.unbindCard(carrierId) }
-                mutableState.update { s -> s.copy(modules = s.modules.map {
-                    if (it.id == module.id) it.copy(legacyCardId = null, legacyCardTitle = null) else it
-                }, status = "已从载体「${module.legacyCardTitle ?: carrierId}」迁移为独立背屏卡。") }
-            } else {
-                mutableState.update { it.copy(error =
-                    "独立背屏卡已安装，但恢复载体「${module.legacyCardTitle ?: carrierId}」的原始资源失败。") }
-            }
+        val managerInstalled = prefs.getBoolean(PREF_MANAGER_INSTALLED, false) ||
+            isManagerCardConfirmedByTasks(state.value.installTasks)
+        if (managerInstalled && !prefs.getBoolean(PREF_MANAGER_INSTALLED, false)) {
+            prefs.edit().putBoolean(PREF_MANAGER_INSTALLED, true).apply()
+        }
+        mutableState.update {
+            it.copy(
+                modules = modules,
+                managerCardInstalled = it.managerCardInstalled || managerInstalled,
+            )
         }
     }
 
-    private val migratedCarriers = mutableSetOf<String>()
+    private fun carrierBackupFile(cardId: String): File =
+        File(getApplication<Application>().getExternalFilesDir(null), "backups/$cardId/original.zip")
 
     /**
      * Writes the stored original.zip back over the carrier's rearscreen resource.
      * Returns false when no backup exists or no privileged channel can write it.
      */
     private suspend fun restoreCarrierIfPossible(cardId: String): Boolean {
-        val backup = File(getApplication<Application>().getExternalFilesDir(null),
-            "backups/$cardId/original.zip")
+        val backup = carrierBackupFile(cardId)
         if (!backup.isFile) return false
         return withContext(Dispatchers.IO) {
             runCatching {

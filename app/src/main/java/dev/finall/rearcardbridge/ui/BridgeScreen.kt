@@ -2,7 +2,10 @@ package dev.finall.rearcardbridge.ui
 
 import android.content.Intent
 import android.net.Uri
+import android.widget.Toast
 import androidx.compose.foundation.Canvas
+import androidx.compose.foundation.rememberScrollState
+import androidx.compose.foundation.verticalScroll
 import androidx.compose.ui.graphics.Color
 import androidx.compose.foundation.layout.*
 import androidx.compose.foundation.lazy.LazyColumn
@@ -26,8 +29,10 @@ import androidx.compose.ui.unit.sp
 import dev.finall.rearcardbridge.BuildConfig
 import dev.finall.rearcardbridge.model.BridgeUiState
 import dev.finall.rearcardbridge.model.InstallMode
+import dev.finall.rearcardbridge.model.LocalCarrier
 import dev.finall.rearcardbridge.model.ModuleInfo
 import dev.finall.rearcardbridge.model.ShizukuStatus
+import dev.finall.rearcardbridge.module.install.InstallTaskState
 import dev.finall.rearcardbridge.store.CatalogModule
 import top.yukonga.miuix.kmp.basic.*
 import top.yukonga.miuix.kmp.icon.MiuixIcons
@@ -51,6 +56,7 @@ fun BridgeScreen(
     onAuthorize: () -> Unit,
     onRefresh: () -> Unit,
     onDismissError: () -> Unit,
+    onDismissNotice: () -> Unit,
     onInstallModuleZip: () -> Unit,
     onInstallModuleGit: (String, String?) -> Unit,
     onRefreshShop: () -> Unit,
@@ -64,7 +70,11 @@ fun BridgeScreen(
     onSetBackgroundRefreshInterval: (String, Int) -> Unit,
     onInstallStandalone: (String) -> Unit,
     onUpdateStandalone: (String) -> Unit,
-    onInstallManagerCard: () -> Unit,
+    onOpenCarrierPicker: (String) -> Unit,
+    onUpdateBoundCarrier: (String) -> Unit,
+    onRefreshCarrierPickerCandidates: () -> Unit,
+    onWriteModuleToCarrier: (String, LocalCarrier) -> Unit,
+    onDismissCarrierPicker: () -> Unit,
     onSetInstallMode: (InstallMode) -> Unit,
     onCancelInstallTask: (String) -> Unit,
 ) {
@@ -141,8 +151,7 @@ fun BridgeScreen(
                                     nav.push(BridgeRoute.ModuleDetail(id))
                                 }, contentPadding = listPadding)
                             2 -> SettingsPage(state, onAuthorize, onRefresh, onToggleBackgroundRefresh,
-                                onSetInstallMode, onInstallManagerCard,
-                                contentPadding = listPadding)
+                                onSetInstallMode, contentPadding = listPadding)
                             else -> ModuleListPage(state, onInstallModuleZip, contentPadding = listPadding,
                                 onInstallGit = { showGit = true }, onOpenModule = { id ->
                                     nav.push(BridgeRoute.ModuleDetail(id))
@@ -162,6 +171,8 @@ fun BridgeScreen(
                         onSetBackgroundRefreshInterval = onSetBackgroundRefreshInterval,
                         onInstallStandalone = { onInstallStandalone(route.moduleId) },
                         onUpdateStandalone = { onUpdateStandalone(route.moduleId) },
+                        onOpenCarrierPicker = { onOpenCarrierPicker(route.moduleId) },
+                        onUpdateBoundCarrier = { onUpdateBoundCarrier(route.moduleId) },
                         onCancelInstallTask = onCancelInstallTask)
                 }
             }
@@ -213,6 +224,78 @@ fun BridgeScreen(
             Button(onClick = onDismissError, modifier = Modifier.fillMaxWidth(),
                 colors = ButtonDefaults.buttonColorsPrimary()) { Text("确定") }
         }
+        WindowDialog(show = state.notice != null, title = state.noticeTitle ?: "提示", summary = state.notice,
+            onDismissRequest = onDismissNotice) {
+            Button(onClick = onDismissNotice, modifier = Modifier.fillMaxWidth(),
+                colors = ButtonDefaults.buttonColorsPrimary()) { Text("我知道了") }
+        }
+        val writableCarriers = state.carrierPickerCandidates.filter { it.canWrite }
+        val pickerModuleId = state.carrierPickerModuleId
+        var selectedCarrierId by remember(pickerModuleId, writableCarriers) {
+            mutableStateOf(writableCarriers.firstOrNull()?.id)
+        }
+        val selectedCarrier = writableCarriers.firstOrNull { it.id == selectedCarrierId }
+        WindowDialog(
+            show = pickerModuleId != null,
+            title = if (writableCarriers.isEmpty()) "准备本地 AI 卡片载体" else "选择背屏载体卡片",
+            summary = if (writableCarriers.isEmpty()) {
+                "当前未扫描到可用的本地 AI 卡片资源。无 root 模式需要先在本机准备一张 AI 卡片作为载体：\n\n" +
+                    "1. 打开系统「设置 → 妙享背屏 → AI生成应用卡」\n" +
+                    "2. 下载或生成任意一张 AI 应用卡并应用一次（写入时会直接覆盖该载体且不备份）\n" +
+                    "3. 返回此处点击「重新扫描」选择该卡片"
+            } else {
+                "所选卡片的本地资源会被直接覆盖且不备份。写入后按提示在系统背屏设置重应用一次即可生效。"
+            },
+            onDismissRequest = { if (!state.busy) onDismissCarrierPicker() },
+        ) {
+            Column(verticalArrangement = Arrangement.spacedBy(12.dp)) {
+                if (writableCarriers.isNotEmpty()) {
+                    Column(
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .heightIn(max = 260.dp)
+                            .verticalScroll(rememberScrollState()),
+                        verticalArrangement = Arrangement.spacedBy(8.dp),
+                    ) {
+                        writableCarriers.forEach { carrier ->
+                            Card(Modifier.fillMaxWidth()) {
+                                BasicComponent(
+                                    title = carrier.title,
+                                    summary = carrier.id,
+                                    endActions = { RadioDot(selected = selectedCarrierId == carrier.id) },
+                                    onClick = { selectedCarrierId = carrier.id },
+                                    enabled = !state.busy,
+                                )
+                            }
+                        }
+                    }
+                    Row(horizontalArrangement = Arrangement.spacedBy(12.dp)) {
+                        Button(onClick = onDismissCarrierPicker, modifier = Modifier.weight(1f),
+                            enabled = !state.busy) { Text("取消") }
+                        Button(onClick = onRefreshCarrierPickerCandidates, modifier = Modifier.weight(1f),
+                            enabled = !state.busy) { Text("重新扫描") }
+                    }
+                    Button(
+                        onClick = {
+                            if (pickerModuleId != null && selectedCarrier != null) {
+                                onWriteModuleToCarrier(pickerModuleId, selectedCarrier)
+                            }
+                        },
+                        modifier = Modifier.fillMaxWidth(),
+                        colors = ButtonDefaults.buttonColorsPrimary(),
+                        enabled = !state.busy && selectedCarrier != null,
+                    ) { Text("写入载体") }
+                } else {
+                    Row(horizontalArrangement = Arrangement.spacedBy(12.dp)) {
+                        Button(onClick = onDismissCarrierPicker, modifier = Modifier.weight(1f),
+                            enabled = !state.busy) { Text("关闭") }
+                        Button(onClick = onRefreshCarrierPickerCandidates, modifier = Modifier.weight(1f),
+                            colors = ButtonDefaults.buttonColorsPrimary(),
+                            enabled = !state.busy) { Text("重新扫描") }
+                    }
+                }
+            }
+        }
     }
 }
 
@@ -262,7 +345,11 @@ private fun ModuleListPage(state: BridgeUiState, onInstallZip: () -> Unit,
                     summary = module.version,
                     startAction = { Icon(MiuixIcons.GridView, contentDescription = null, modifier = Modifier.size(36.dp)) },
                     endActions = {
-                        if (module.cardNeedsUpdate == true) UpdateDot()
+                        val needsUpdate = when (state.installMode) {
+                            InstallMode.ROOT -> module.cardNeedsUpdate == true
+                            InstallMode.SHIZUKU -> module.carrierNeedsUpdate == true
+                        }
+                        if (needsUpdate) UpdateDot()
                         ForwardIcon()
                     }, enabled = !state.busy,
                     onClick = { onOpenModule(module.id) })
@@ -279,6 +366,7 @@ private fun ModuleDetailPage(state: BridgeUiState, module: ModuleInfo,
     onOpenSettings: () -> Unit, onUpdate: () -> Unit, onUninstall: () -> Unit,
     onSetBackgroundRefreshInterval: (String, Int) -> Unit,
     onInstallStandalone: () -> Unit, onUpdateStandalone: () -> Unit,
+    onOpenCarrierPicker: () -> Unit, onUpdateBoundCarrier: () -> Unit,
     onCancelInstallTask: (String) -> Unit) {
     val intervalMinutes = module.backgroundIntervalMinutes
     var showIntervalDialog by remember { mutableStateOf(false) }
@@ -288,12 +376,22 @@ private fun ModuleDetailPage(state: BridgeUiState, module: ModuleInfo,
     val intervalValid = parsedInterval != null && parsedInterval >= 5
     LazyColumn(Modifier.fillMaxSize(), contentPadding = PaddingValues(16.dp),
         verticalArrangement = Arrangement.spacedBy(16.dp)) {
-        if (module.cardInstalled && module.cardNeedsUpdate == true) {
+        if (state.installMode == InstallMode.ROOT && module.cardInstalled && module.cardNeedsUpdate == true) {
             item {
                 Card(Modifier.fillMaxWidth()) {
                     BasicComponent(title = "卡片资源有更新",
                         summary = "静态资源有变化，更新背屏上的对应卡片内容",
                         endActions = { ForwardIcon() }, onClick = onUpdateStandalone,
+                        enabled = !state.busy)
+                }
+            }
+        }
+        if (state.installMode == InstallMode.SHIZUKU && module.carrierCardId != null && module.carrierNeedsUpdate == true) {
+            item {
+                Card(Modifier.fillMaxWidth()) {
+                    BasicComponent(title = "载体资源有更新",
+                        summary = "静态资源有变化，重新写入载体「${module.carrierCardTitle ?: module.carrierCardId}」",
+                        endActions = { ForwardIcon() }, onClick = onUpdateBoundCarrier,
                         enabled = !state.busy)
                 }
             }
@@ -343,48 +441,66 @@ private fun ModuleDetailPage(state: BridgeUiState, module: ModuleInfo,
                     endActions = { ForwardIcon() }, onClick = onUninstall, enabled = !state.busy)
             }
         }
-        val moduleTasks = state.installTasks.filter { it.groupId == module.groupId }
-        val pendingTask = moduleTasks.firstOrNull {
-            it.state == dev.finall.rearcardbridge.module.install.InstallTaskState.PENDING ||
-                it.state == dev.finall.rearcardbridge.module.install.InstallTaskState.CLAIMED
-        }
-        if (!module.cardInstalled || pendingTask != null) {
-        item {
-            Card(Modifier.fillMaxWidth()) {
-                BasicComponent(title = "独立背屏卡",
-                    summary = if (module.legacyCardId != null)
-                        "该模块此前写在载体「${module.legacyCardTitle ?: module.legacyCardId}」上"
-                    else "把模块直接插入为一张新卡，不占用现有载体")
-                if (pendingTask == null) {
-                    if (!module.cardInstalled) {
+        if (state.installMode == InstallMode.SHIZUKU) {
+            item {
+                Card(Modifier.fillMaxWidth()) {
+                    BasicComponent(title = "背屏载体",
+                        summary = if (module.carrierCardId != null)
+                            "当前载体：${module.carrierCardTitle ?: module.carrierCardId}"
+                        else "无需 root，经 Shizuku 将模块写入一张本地 AI 应用卡（直接覆盖且不备份）")
+                    if (module.carrierCardId == null) {
                         BasicComponent(
-                            title = if (module.legacyCardId != null) "迁移为独立背屏卡" else "安装为新卡",
-                            summary = when (state.installMode) {
-                                InstallMode.ROOT -> "root 直连写入，原载体将自动恢复"
-                                InstallMode.SHIZUKU -> "暂存资源后由背屏管理器卡插入，原载体将自动恢复"
-                            },
-                            endActions = { ForwardIcon() }, onClick = onInstallStandalone,
+                            title = "写入到背屏载体",
+                            summary = if (state.shizuku.status == ShizukuStatus.READY)
+                                "选择一张本地 AI 应用卡写入资源"
+                            else "需先在「设置与关于」启动并授权 Shizuku",
+                            endActions = { ForwardIcon() }, onClick = onOpenCarrierPicker,
                             enabled = !state.busy)
                     } else {
-                        BasicComponent(title = "已安装为独立背屏卡",
-                            summary = "脚本与内容变化由卡片自动更新，无需重新安装")
+                        BasicComponent(title = "载体状态",
+                            summary = if (module.carrierNeedsUpdate == true)
+                                "静态资源有更新，请重新写入并在系统背屏设置重应用"
+                            else "静态资源一致，脚本与数据自动更新")
+                        BasicComponent(title = "更新载体资源",
+                            summary = "重新写入「${module.carrierCardTitle ?: module.carrierCardId}」（不备份）",
+                            endActions = { ForwardIcon() }, onClick = onUpdateBoundCarrier,
+                            enabled = !state.busy)
+                        BasicComponent(title = "更换背屏载体",
+                            summary = "选择另一张本地 AI 应用卡写入",
+                            endActions = { ForwardIcon() }, onClick = onOpenCarrierPicker,
+                            enabled = !state.busy)
                     }
-                } else {
-                    BasicComponent(title = "安装任务进行中",
-                        summary = when (pendingTask.state) {
-                            dev.finall.rearcardbridge.module.install.InstallTaskState.PENDING ->
-                                "已暂存。请打开背屏「RearCard 安装管理器」卡片完成插入"
-                            dev.finall.rearcardbridge.module.install.InstallTaskState.CLAIMED ->
-                                "中转卡正在执行安装"
-                            else -> pendingTask.state.name
-                        })
-                    BasicComponent(title = "取消安装任务",
-                        endActions = { ForwardIcon() },
-                        onClick = { onCancelInstallTask(pendingTask.taskId) },
-                        enabled = !state.busy)
                 }
             }
-        }
+        } else {
+            val moduleTasks = state.installTasks.filter { it.groupId == module.groupId }
+            val pendingTask = moduleTasks.firstOrNull {
+                it.state == InstallTaskState.PENDING || it.state == InstallTaskState.CLAIMED
+            }
+            if (!module.cardInstalled || pendingTask != null) {
+                item {
+                    Card(Modifier.fillMaxWidth()) {
+                        BasicComponent(title = "独立背屏卡",
+                            summary = if (module.carrierCardId != null)
+                                "该模块此前写在载体「${module.carrierCardTitle ?: module.carrierCardId}」上"
+                            else "把模块直接插入为一张新卡，不占用现有载体")
+                        if (pendingTask == null) {
+                            BasicComponent(
+                                title = "安装为新卡",
+                                summary = "通过 root 直连插入为独立背屏卡",
+                                endActions = { ForwardIcon() }, onClick = onInstallStandalone,
+                                enabled = !state.busy)
+                        } else {
+                            BasicComponent(title = "安装任务进行中",
+                                summary = pendingTask.state.name)
+                            BasicComponent(title = "取消安装任务",
+                                endActions = { ForwardIcon() },
+                                onClick = { onCancelInstallTask(pendingTask.taskId) },
+                                enabled = !state.busy)
+                        }
+                    }
+                }
+            }
         }
     }
     WindowDialog(show = showIntervalDialog, title = "后台刷新间隔",
@@ -417,7 +533,7 @@ private fun formatRefreshTime(epochMillis: Long): String =
 @Composable
 private fun SettingsPage(state: BridgeUiState, onAuthorize: () -> Unit, onRefresh: () -> Unit,
     onToggleBackgroundRefresh: () -> Unit,
-    onSetInstallMode: (InstallMode) -> Unit, onInstallManagerCard: () -> Unit,
+    onSetInstallMode: (InstallMode) -> Unit,
     contentPadding: PaddingValues) {
     val context = LocalContext.current
     val ready = state.shizuku.status == ShizukuStatus.READY
@@ -427,42 +543,37 @@ private fun SettingsPage(state: BridgeUiState, onAuthorize: () -> Unit, onRefres
             Card(Modifier.fillMaxWidth()) {
                 BasicComponent(title = "安装授权模式", summary = "决定背屏卡如何写入系统")
                 BasicComponent(title = "root 直装",
-                    summary = "通过 KernelSU 在 App 内直接执行插入与移除",
+                    summary = "通过 KernelSU 在 App 内直接插入为独立背屏卡，不占用现有载体",
                     endActions = { RadioDot(selected = state.installMode == InstallMode.ROOT) },
                     onClick = { onSetInstallMode(InstallMode.ROOT) },
                     enabled = !state.busy)
-                BasicComponent(title = "Shizuku + 管理器卡",
-                    summary = "资源经 Shizuku 暂存，由背屏管理器卡在系统侧完成插入",
+                BasicComponent(title = "Shizuku 载体写入",
+                    summary = "无需 root，经 Shizuku 写入一张本地 AI 应用卡（兼容 HyperOS 4.0 / 4.1）",
                     endActions = { RadioDot(selected = state.installMode == InstallMode.SHIZUKU) },
                     onClick = { onSetInstallMode(InstallMode.SHIZUKU) },
                     enabled = !state.busy)
-            }
-        }
-        if (state.installMode == InstallMode.SHIZUKU) {
-            item {
-                Card(Modifier.fillMaxWidth()) {
-                    BasicComponent(title = "安装管理器卡到背屏",
-                        summary = if (state.managerCardInstalled)
-                            "已安装；打开背屏上的「RearCard 安装管理器」即可执行队列中的安装"
-                        else
-                            "需要 root 一次性引导；安装后打开它即可在背屏执行安装队列",
-                        endActions = { ForwardIcon() }, onClick = onInstallManagerCard,
-                        enabled = !state.busy)
-                }
             }
         }
         item {
             Card(Modifier.fillMaxWidth()) {
                 BasicComponent(title = "Shizuku", summary = when (state.shizuku.status) {
                     ShizukuStatus.NOT_RUNNING -> "未运行，请先启动 Shizuku"
-                    ShizukuStatus.AUTH_REQUIRED -> "未授权，无 root 暂存安装需要授权"
+                    ShizukuStatus.AUTH_REQUIRED -> "未授权，无 root 载体写入需要授权"
                     ShizukuStatus.CONNECTING -> "正在连接…"
-                    ShizukuStatus.READY -> "已连接，无 root 时用于暂存安装包"
+                    ShizukuStatus.READY -> "已连接，无 root 时可直接写入本地 AI 卡片载体"
                     ShizukuStatus.ERROR -> state.shizuku.message.ifBlank { "连接失败" }
                 })
-                BasicComponent(title = "授权与连接",
-                    summary = "仅无 root 设备的暂存安装需要 Shizuku",
-                    endActions = { ForwardIcon() }, onClick = if (ready) onRefresh else onAuthorize,
+                BasicComponent(
+                    title = if (ready) "已连接 · 刷新状态" else "授权与连接",
+                    summary = if (ready) "Shizuku 已就绪，点按可刷新模块与安装状态"
+                    else "无 root 设备需要启动并授权 Shizuku",
+                    endActions = { ForwardIcon() },
+                    onClick = if (ready) {
+                        {
+                            onRefresh()
+                            Toast.makeText(context, "Shizuku 已连接，状态已刷新", Toast.LENGTH_SHORT).show()
+                        }
+                    } else onAuthorize,
                     enabled = !state.busy)
             }
         }

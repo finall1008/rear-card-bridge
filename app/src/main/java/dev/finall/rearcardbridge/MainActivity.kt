@@ -36,6 +36,7 @@ class MainActivity : ComponentActivity() {
             BridgeScreen(state = state,
                 onAuthorize = viewModel::authorize, onRefresh = viewModel::refresh,
                 onDismissError = viewModel::dismissError,
+                onDismissNotice = viewModel::dismissNotice,
                 onInstallModuleZip = { pickModule.launch(arrayOf("application/zip", "application/x-zip-compressed", "application/octet-stream")) },
                 onInstallModuleGit = viewModel::installModuleGit,
                 onRefreshShop = viewModel::refreshShop,
@@ -49,7 +50,11 @@ class MainActivity : ComponentActivity() {
                 onSetBackgroundRefreshInterval = viewModel::setBackgroundRefreshInterval,
                 onInstallStandalone = viewModel::installStandalone,
                 onUpdateStandalone = viewModel::updateStandalone,
-                onInstallManagerCard = viewModel::installManagerCard,
+                onOpenCarrierPicker = viewModel::openCarrierPicker,
+                onUpdateBoundCarrier = viewModel::updateBoundCarrier,
+                onRefreshCarrierPickerCandidates = viewModel::refreshCarrierPickerCandidates,
+                onWriteModuleToCarrier = viewModel::writeModuleToCarrier,
+                onDismissCarrierPicker = viewModel::dismissCarrierPicker,
                 onSetInstallMode = viewModel::setInstallMode,
                 onCancelInstallTask = viewModel::cancelInstallTask)
         }

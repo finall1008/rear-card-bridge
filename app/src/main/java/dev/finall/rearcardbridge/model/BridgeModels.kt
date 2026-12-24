@@ -18,17 +18,20 @@ data class ModuleInfo(
     val backgroundLastRefreshAt: Long? = null,
     val backgroundNextRefreshAt: Long? = null,
     val backgroundRefreshError: String? = null,
-    /** True once a card install reported success; an installed snapshot exists. */
+    /** True once a standalone card install reported success; an installed snapshot exists. */
     val cardInstalled: Boolean = false,
-    /** Null = unknown/not computed; true = installed static resources differ from the current module. */
+    /** Null = unknown/not computed; true = installed standalone static resources differ from the current module. */
     val cardNeedsUpdate: Boolean? = null,
-    /** Legacy carrier this module was written into before standalone cards existed. */
-    val legacyCardId: String? = null,
-    val legacyCardTitle: String? = null,
+    /** Local AI carrier card this module was written into via Shizuku. */
+    val carrierCardId: String? = null,
+    val carrierCardTitle: String? = null,
+    /** Null = unknown/not bound; true = carrier static resources differ from the current module. */
+    val carrierNeedsUpdate: Boolean? = null,
 )
 enum class ShizukuStatus { NOT_RUNNING, AUTH_REQUIRED, CONNECTING, READY, ERROR }
 data class ShizukuState(val status: ShizukuStatus, val message: String = "")
 data class OperationResult(val success: Boolean, val code: String, val message: String)
+data class LocalCarrier(val id: String, val title: String, val canWrite: Boolean)
 
 /** How card installs reach the privileged rear-card host. */
 enum class InstallMode(val prefName: String) {
@@ -52,9 +55,13 @@ data class BridgeUiState(
     val packageName: String? = null,
     val packageEntries: List<String> = emptyList(),
     val busy: Boolean = false,
-    val status: String = "导入内容后安装为独立背屏卡。",
+    val status: String = "导入内容后写入背屏卡片。",
     val contentRevision: Long = 0L,
     val error: String? = null,
+    val noticeTitle: String? = null,
+    val notice: String? = null,
+    val carrierPickerModuleId: String? = null,
+    val carrierPickerCandidates: List<LocalCarrier> = emptyList(),
     val modules: List<ModuleInfo> = emptyList(),
     val modulesLoaded: Boolean = false,
     val activeModuleId: String? = null,

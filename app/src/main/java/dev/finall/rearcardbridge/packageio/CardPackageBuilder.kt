@@ -262,11 +262,11 @@ class CardPackageBuilder {
     }
 
     /**
-     * Live carrier manifest. With a module id it additionally wires the bridge protocol
-     * validated on-device: every second MAML reads the JsCanvas SharedPreferences key the
-     * runtime writes from localStorage, forwards new outbox batches through
-     * ContentResolver.call, and publishes batch acks / synchronous results / polled results
-     * back as HostVars.
+     * Live carrier manifest. With a module id it additionally wires the zero-MethodCommand
+     * bridge protocol: MAML uses built-in FileBinder to read the JsCanvas SharedPreferences XML
+     * written from localStorage, slices out `<string name="bridge_outbox">...</string>`, and
+     * forwards unseen batches via ContentProviderBinder (`/rpc/<groupId>`), publishing acks /
+     * synchronous results / polled async results back as HostVars.
      */
     private fun liveManifestXml(
         canvasName: String,
@@ -275,12 +275,48 @@ class CardPackageBuilder {
         bridgeModuleId: String? = null,
     ): String {
         val bridge = if (bridgeGroupId != null && bridgeModuleId != null) {
-            bridgeManifestSection(canvasName, bridgeGroupId)
+            bridgeManifestSection(canvasName)
         } else ""
         val bridgeBinders = if (bridgeGroupId != null && bridgeModuleId != null) """
             <ContentProviderBinder name="bridge_results_source" uri="content://${BuildConfig.APPLICATION_ID}.bridge/results/${xmlAttr(bridgeGroupId)}" columns="payload" updateInterval="1">
               <Variable name="bridge_results" type="string" column="payload" row="0"/>
-            </ContentProviderBinder>""" else ""
+            </ContentProviderBinder>
+            <ContentProviderBinder name="bridge_rpc_source" uri="content://${BuildConfig.APPLICATION_ID}.bridge/rpc/${xmlAttr(bridgeGroupId)}" columns="batch,sync_results" whereExp="@bridge_outbox" queryAtStart="false">
+              <Variable name="bridge_outbox_ack" type="string" column="batch" row="0"/>
+              <Variable name="bridge_sync" type="string" column="sync_results" row="0"/>
+            </ContentProviderBinder>
+            <FileBinder name="bridge_sp_scan" dir="$HOST_SHARED_PREFS_DIR" filter="xml">
+              <Variable name="bridge_sp_probe_name" type="string" index="#bridge_sp_probe"/>
+            </FileBinder>
+            <FileBinder name="bridge_sp_file" dir="$HOST_SHARED_PREFS_DIR" filter="xml">
+              <Variable name="bridge_sp_file_name" type="string" index="#bridge_sp_idx"/>
+              <Variable name="bridge_sp_xml" type="text" index="#bridge_sp_idx"/>
+              <Trigger>
+                <IfCommand ifCondition="and(eqs(@bridge_sp_file_name,@bridge_sp_target),gt(len(@bridge_sp_xml),0))">
+                  <Consequent>
+                    <VariableCommand name="bridge_ob_start" expression="strIndexOf(@bridge_sp_xml,'&lt;string name=&quot;bridge_outbox&quot;&gt;')"/>
+                    <IfCommand ifCondition="ge(#bridge_ob_start,0)">
+                      <Consequent>
+                        <VariableCommand name="bridge_ob_tail" expression="substr(@bridge_sp_xml,#bridge_ob_start)" type="string"/>
+                        <VariableCommand name="bridge_ob_end" expression="strIndexOf(@bridge_ob_tail,'&lt;/string&gt;')"/>
+                        <IfCommand ifCondition="gt(#bridge_ob_end,29)">
+                          <Consequent>
+                            <VariableCommand name="bridge_ob_raw" expression="substr(@bridge_ob_tail,29,#bridge_ob_end-29)" type="string"/>
+                            <VariableCommand name="bridge_outbox" expression="strReplace(@bridge_ob_raw,'&amp;quot;','&quot;')" type="string"/>
+                            <IfCommand ifCondition="and(lt(len(@bridge_outbox),450000),not(eqs(@bridge_outbox,@bridge_outbox_seen)))">
+                              <Consequent>
+                                <VariableCommand name="bridge_outbox_seen" expression="@bridge_outbox" type="string"/>
+                                <BinderCommand name="bridge_rpc_source" command="refresh"/>
+                              </Consequent>
+                            </IfCommand>
+                          </Consequent>
+                        </IfCommand>
+                      </Consequent>
+                    </IfCommand>
+                  </Consequent>
+                </IfCommand>
+              </Trigger>
+            </FileBinder>""" else ""
         val bridgeHostVars = if (bridgeGroupId != null && bridgeModuleId != null) """
             <HostVar name="bridge_results" type="string"/>
             <HostVar name="bridge_outbox_ack" type="string"/>
@@ -302,30 +338,35 @@ class CardPackageBuilder {
     }
 
     /**
-     * Native-side half of the bridge protocol. The JsCanvas localStorage of the host writes
-     * into SharedPreferences named jscanvas_<canvasName.hashCode hex>_<customEditLocalId|0>;
-     * this block polls the outbox key every 100 ms and forwards unseen batches. Local ops
-     * (config/storage/files) must answer well within a second; a 1 s tick made sequential
-     * module startup chains take tens of seconds.
+     * Native-side half of the bridge protocol using only built-in MAML binders (no MethodCommand
+     * or FieldCommand, compatible with HyperOS 4.1 MethodCommandAllowlist). JsCanvas localStorage
+     * writes to jscanvas_<canvasName.hashCode hex>_<customEditLocalId|0>.xml; this tick locates
+     * that file's FileBinder index and refreshes bridge_sp_file every 150 ms.
      */
-    private fun bridgeManifestSection(canvasName: String, groupId: String): String {
+    private fun bridgeManifestSection(canvasName: String): String {
         val prefsHash = Integer.toHexString(canvasName.hashCode())
         return """
-          <Var name="bridge_tick" expression="int(#time/100)" threshold="1">
+          <Var name="bridge_tick" expression="int(#time/50)" threshold="1">
             <Trigger>
-              <FieldCommand class="com.miui.maml.ScreenContext" target="__objContext" targetType="var" field="mContext" method="get" return="bridge_ctx" returnType="object"/>
-              <MethodCommand class="android.content.Context" target="bridge_ctx" targetType="var" method="createDeviceProtectedStorageContext" return="bridge_dp" returnType="object"/>
-              <MethodCommand class="android.content.Context" target="bridge_dp" targetType="var" method="getSharedPreferences" paramTypes="java.lang.String,int" params="'jscanvas_${prefsHash}_' + ifelse(eq(len(@customEditLocalId),0),'0',@customEditLocalId),0" return="bridge_prefs" returnType="object"/>
-              <MethodCommand class="android.content.SharedPreferences" target="bridge_prefs" targetType="var" method="getString" paramTypes="java.lang.String,java.lang.String" params="'bridge_outbox',''" return="bridge_outbox" returnType="string"/>
-              <IfCommand ifCondition="gt(len(@bridge_outbox),0)*not(eqs(@bridge_outbox,@bridge_outbox_seen))">
+              <VariableCommand name="bridge_sp_target" expression="'jscanvas_${prefsHash}_' + ifelse(eq(len(@customEditLocalId),0),'0',@customEditLocalId) + '.xml'" type="string"/>
+              <IfCommand ifCondition="not(eqs(@bridge_sp_file_name,@bridge_sp_target))">
                 <Consequent>
-                  <VariableCommand name="bridge_outbox_seen" expression="@bridge_outbox" type="string"/>
-                  <MethodCommand class="android.content.Context" target="bridge_ctx" targetType="var" method="getContentResolver" return="bridge_resolver" returnType="object"/>
-                  <MethodCommand class="android.os.Bundle" target="bridge_extras" targetType="ctor" method="Bundle" return="bridge_extras" returnType="object"/>
-                  <MethodCommand class="android.os.Bundle" target="bridge_extras" targetType="var" method="putString" paramTypes="java.lang.String,java.lang.String" params="'payload',@bridge_outbox"/>
-                  <MethodCommand class="android.content.ContentResolver" target="bridge_resolver" targetType="var" method="call" paramTypes="java.lang.String,java.lang.String,java.lang.String,android.os.Bundle" params="'${BuildConfig.APPLICATION_ID}.bridge','bridge_batch','${xmlAttr(groupId)}','bridge_extras'" return="bridge_result" returnType="object"/>
-                  <MethodCommand class="android.os.Bundle" target="bridge_result" targetType="var" method="getString" paramTypes="java.lang.String" params="'batch'" return="bridge_outbox_ack" returnType="string"/>
-                  <MethodCommand class="android.os.Bundle" target="bridge_result" targetType="var" method="getString" paramTypes="java.lang.String" params="'sync_results'" return="bridge_sync" returnType="string"/>
+                  <VariableCommand name="bridge_sp_found" expression="0"/>
+                  <BinderCommand name="bridge_sp_scan" command="refresh"/>
+                  <LoopCommand indexName="bridge_sp_probe" begin="0" count="#bridge_sp_scan.count" loopCondition="eq(#bridge_sp_found,0)">
+                    <BinderCommand name="bridge_sp_scan" command="refresh"/>
+                    <IfCommand ifCondition="eqs(@bridge_sp_probe_name,@bridge_sp_target)">
+                      <Consequent>
+                        <VariableCommand name="bridge_sp_idx" expression="#bridge_sp_probe"/>
+                        <VariableCommand name="bridge_sp_found" expression="1"/>
+                      </Consequent>
+                    </IfCommand>
+                  </LoopCommand>
+                </Consequent>
+              </IfCommand>
+              <IfCommand ifCondition="or(eq(#bridge_sp_found,1),eqs(@bridge_sp_file_name,@bridge_sp_target))">
+                <Consequent>
+                  <BinderCommand name="bridge_sp_file" command="refresh"/>
                 </Consequent>
               </IfCommand>
             </Trigger>
@@ -448,6 +489,8 @@ class CardPackageBuilder {
     }
 
     companion object {
+        private const val HOST_SHARED_PREFS_DIR =
+            "/data/user_de/0/com.xiaomi.subscreencenter/shared_prefs"
         private val CLASSIC_TYPES = setOf(
             "text/javascript",
             "application/javascript",

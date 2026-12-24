@@ -2,6 +2,7 @@ package dev.finall.rearcardbridge.module.install
 
 import android.content.ContentProvider
 import android.content.ContentValues
+import android.content.Context
 import android.database.Cursor
 import android.database.MatrixCursor
 import android.net.Uri
@@ -94,6 +95,12 @@ class InstallProvider : ContentProvider() {
             result.putString("message", "只能回报已领取的任务。")
             putTask(result, updated)
             return
+        }
+        val managerConfirmed = updated.cardId != InstallManager.MANAGER_CARD_ID ||
+            outcome.success || outcome.code == "INSERT_-6"
+        if (managerConfirmed) {
+            context?.getSharedPreferences(InstallManager.PREFS_NAME, Context.MODE_PRIVATE)
+                ?.edit()?.putBoolean(InstallManager.PREF_MANAGER_INSTALLED, true)?.apply()
         }
         putTask(result, updated)
         result.putString("status", "OK")

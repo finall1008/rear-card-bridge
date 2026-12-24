@@ -49,7 +49,18 @@ class LiveContentStore(private val context: Context) {
             .also { writeBindings(bindings() + it) }
     }
 
-    /** Clears the legacy carrier binding recorded against a group. */
+    /** Records the local carrier card a group was written into, clearing any prior occupant of that carrier. */
+    fun bindCard(groupId: String, cardId: String, cardTitle: String) = synchronized(ContentOperations.lock) {
+        writeBindings(bindings().map { binding ->
+            when {
+                binding.id == groupId -> binding.copy(cardId = cardId, cardTitle = cardTitle)
+                binding.cardId == cardId -> binding.copy(cardId = null, cardTitle = null)
+                else -> binding
+            }
+        })
+    }
+
+    /** Clears the carrier binding recorded against a group. */
     fun unbindCard(cardId: String) = synchronized(ContentOperations.lock) {
         writeBindings(bindings().map {
             if (it.cardId == cardId) it.copy(cardId = null, cardTitle = null) else it

@@ -232,13 +232,19 @@ class CardPackageBuilderTest {
             val uris = (0 until binders.length).map { (binders.item(it) as Element).getAttribute("uri") }
             val bridgeAuthority = dev.finall.rearcardbridge.BuildConfig.APPLICATION_ID + ".bridge"
             assertTrue(uris.contains("content://$bridgeAuthority/results/$groupId"))
+            assertTrue(uris.contains("content://$bridgeAuthority/rpc/$groupId"))
+            val fileBinders = widget.getElementsByTagName("FileBinder")
+            assertEquals(2, fileBinders.length)
+            assertEquals(0, widget.getElementsByTagName("MethodCommand").length)
+            assertEquals(0, widget.getElementsByTagName("FieldCommand").length)
             val canvas = widget.getElementsByTagName("JsCanvas").item(0) as Element
             val hostVars = canvas.getElementsByTagName("HostVar")
             val hostNames = (0 until hostVars.length).map { (hostVars.item(it) as Element).getAttribute("name") }
             assertTrue(hostNames.containsAll(listOf("bridge_live_payload", "bridge_results", "bridge_outbox_ack", "bridge_sync")))
             val prefsName = "jscanvas_" + Integer.toHexString("module_card".hashCode()) + "_"
-            assertTrue(xml.contains("'$prefsName' + ifelse(eq(len(@customEditLocalId),0),'0',@customEditLocalId)"))
-            assertTrue(xml.contains("'$bridgeAuthority','bridge_batch','$groupId','bridge_extras'"))
+            assertTrue(xml.contains("'$prefsName' + ifelse(eq(len(@customEditLocalId),0),'0',@customEditLocalId) + '.xml'"))
+            assertTrue(xml.contains("whereExp=\"@bridge_outbox\""))
+            assertTrue(xml.contains("BinderCommand name=\"bridge_rpc_source\" command=\"refresh\""))
             val script = canvas.getElementsByTagName("Script").item(0).textContent
             assertTrue(script.contains("var MODULE_ID = 'dev.example.weather';"))
             assertTrue(script.contains("localStorage.setItem('bridge_outbox'"))
