@@ -40,10 +40,11 @@ class UpdateContentProvider : ContentProvider() {
             }
             val token = Binder.clearCallingIdentity()
             try {
-                BackgroundRefreshScheduler.scheduleProviderSync(context, authority)
+                val accepted = BackgroundRefreshScheduler.scheduleProviderSync(context, authority)
                 return result.apply {
-                    putString("status", "ACCEPTED")
+                    putString("status", if (accepted) "ACCEPTED" else "DISABLED")
                     putString("authority", authority)
+                    if (!accepted) putString("message", "后台刷新未开启。")
                 }
             } finally {
                 Binder.restoreCallingIdentity(token)

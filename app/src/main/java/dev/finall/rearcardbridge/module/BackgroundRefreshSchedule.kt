@@ -18,3 +18,18 @@ data class BackgroundRefreshSchedule(
         const val MIN_INTERVAL_MINUTES = 5
     }
 }
+
+/** Pure delay policy for external provider push syncs (debounce + minimum cooldown). */
+internal object ProviderSyncPolicy {
+    const val DEBOUNCE_MS = 2_000L
+    const val COOLDOWN_MS = 30_000L
+    const val DEADLINE_SLACK_MS = 8_000L
+
+    fun latencyMs(nowMs: Long, lastSyncFinishedAtMs: Long): Long {
+        if (lastSyncFinishedAtMs <= 0L) return DEBOUNCE_MS
+        val elapsed = (nowMs - lastSyncFinishedAtMs).coerceAtLeast(0L)
+        return (COOLDOWN_MS - elapsed).coerceAtLeast(DEBOUNCE_MS)
+    }
+
+    fun overrideDeadlineMs(latencyMs: Long): Long = latencyMs + DEADLINE_SLACK_MS
+}

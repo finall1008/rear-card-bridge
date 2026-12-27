@@ -73,9 +73,16 @@ class BackgroundRefreshService : JobService() {
     }
 
     private fun startProviderSync(params: JobParameters): Boolean {
+        BackgroundRefreshScheduler.restorePreference(this)
+        if (!BackgroundRefreshScheduler.isEnabled(this)) {
+            BackgroundRefreshScheduler.takePendingProviderAuthorities(this)
+            return false
+        }
         val authorities = BackgroundRefreshScheduler.takePendingProviderAuthorities(this)
         if (authorities.isEmpty()) return false
+        BackgroundRefreshScheduler.setProviderSyncRunning(true)
         val job = scope.launch {
+            var cancelled = false
             try {
                 executionMutex.withLock {
                     val runner = BackgroundModuleRunner(this@BackgroundRefreshService)
@@ -90,8 +97,10 @@ class BackgroundRefreshService : JobService() {
                                 .put("trigger", "provider_updated")
                                 .put("authority", authority)
                             try {
-                                runner.run(module, trigger)
-                                BackgroundRefreshScheduler.recordAttempt(this@BackgroundRefreshService, id, success = true)
+                                val outcome = runner.run(module, trigger)
+                                if (outcome.didSync) {
+                                    BackgroundRefreshScheduler.recordAttempt(this@BackgroundRefreshService, id, success = true)
+                                }
                             } catch (error: CancellationException) {
                                 throw error
                             } catch (error: Exception) {
@@ -102,13 +111,17 @@ class BackgroundRefreshService : JobService() {
                         }
                     }
                 }
-                jobs.remove(params.jobId)
-                jobFinished(params, false)
             } catch (error: CancellationException) {
+                cancelled = true
                 throw error
-            } catch (error: Exception) {
+            } catch (_: Exception) {
+                // Individual module failures are recorded above; never tight-loop JobScheduler retries.
+            } finally {
                 jobs.remove(params.jobId)
-                jobFinished(params, false)
+                if (!cancelled) {
+                    jobFinished(params, false)
+                }
+                BackgroundRefreshScheduler.recordProviderSyncFinished(this@BackgroundRefreshService)
             }
         }
         jobs[params.jobId] = job
@@ -122,6 +135,7 @@ class BackgroundRefreshService : JobService() {
     override fun onStopJob(params: JobParameters): Boolean {
         jobs.remove(params.jobId)?.cancel()
         if (params.jobId == BackgroundRefreshScheduler.PROVIDER_SYNC_JOB_ID) {
+            BackgroundRefreshScheduler.setProviderSyncRunning(false)
             return false
         }
         val enabled = BackgroundRefreshScheduler.isEnabled(this)

@@ -5,6 +5,7 @@ import android.app.job.JobScheduler
 import android.content.ComponentName
 import android.content.Context
 import android.os.PersistableBundle
+import java.util.concurrent.atomic.AtomicBoolean
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.asStateFlow
 import kotlinx.coroutines.flow.update
@@ -17,7 +18,9 @@ object BackgroundRefreshScheduler {
     private const val ENABLED = "enabled"
     private const val DUE_AT = "due_at"
     private const val PENDING_PROVIDER_AUTHORITIES = "pending_provider_authorities"
+    private const val LAST_PROVIDER_SYNC_AT = "last_provider_sync_at"
     private val providerSyncLock = Any()
+    private val providerSyncRunning = AtomicBoolean(false)
     private val mutableState = MutableStateFlow(BackgroundRefreshState())
     val state = mutableState.asStateFlow()
 
@@ -35,7 +38,14 @@ object BackgroundRefreshScheduler {
 
     fun setEnabled(context: Context, enabled: Boolean) {
         preferences(context).edit().putBoolean(ENABLED, enabled).apply()
-        if (!enabled) context.getSystemService(JobScheduler::class.java).cancel(JOB_ID)
+        if (!enabled) {
+            val scheduler = context.getSystemService(JobScheduler::class.java)
+            scheduler.cancel(JOB_ID)
+            scheduler.cancel(PROVIDER_SYNC_JOB_ID)
+            synchronized(providerSyncLock) {
+                preferences(context).edit().remove(PENDING_PROVIDER_AUTHORITIES).apply()
+            }
+        }
         mutableState.update { it.copy(enabled = enabled,
             message = if (enabled) "后台刷新已开启，等待系统安排" else "后台刷新未开启") }
     }
@@ -109,24 +119,36 @@ object BackgroundRefreshScheduler {
         }
     }
 
-    /** Coalesces external provider change notifications into one short-delay sync job. */
-    fun scheduleProviderSync(context: Context, authority: String) {
+    /**
+     * Coalesces external provider change notifications into one throttled sync job.
+     * Never cancels an already-running or already-pending sync job; late arrivals stay
+     * queued and are scheduled once the current run completes (subject to cooldown).
+     */
+    fun scheduleProviderSync(context: Context, authority: String): Boolean {
         val cleanAuthority = authority.trim()
-        if (cleanAuthority.isEmpty()) return
+        if (cleanAuthority.isEmpty() || !isEnabled(context)) return false
         synchronized(providerSyncLock) {
             val prefs = preferences(context)
             val updated = HashSet(prefs.getStringSet(PENDING_PROVIDER_AUTHORITIES, emptySet()).orEmpty())
             updated.add(cleanAuthority)
             prefs.edit().putStringSet(PENDING_PROVIDER_AUTHORITIES, updated).apply()
+            schedulePendingProviderSyncLocked(context)
         }
-        val job = JobInfo.Builder(
-            PROVIDER_SYNC_JOB_ID,
-            ComponentName(context, BackgroundRefreshService::class.java),
-        )
-            .setMinimumLatency(2_000L)
-            .setOverrideDeadline(10_000L)
-            .build()
-        runCatching { context.getSystemService(JobScheduler::class.java).schedule(job) }
+        return true
+    }
+
+    internal fun setProviderSyncRunning(running: Boolean) {
+        providerSyncRunning.set(running)
+    }
+
+    internal fun recordProviderSyncFinished(context: Context) {
+        synchronized(providerSyncLock) {
+            preferences(context).edit().putLong(LAST_PROVIDER_SYNC_AT, System.currentTimeMillis()).apply()
+            providerSyncRunning.set(false)
+            if (isEnabled(context)) {
+                schedulePendingProviderSyncLocked(context)
+            }
+        }
     }
 
     internal fun takePendingProviderAuthorities(context: Context): List<String> =
@@ -141,6 +163,26 @@ object BackgroundRefreshScheduler {
             }
             authorities
         }
+
+    private fun schedulePendingProviderSyncLocked(context: Context) {
+        if (providerSyncRunning.get()) return
+        val prefs = preferences(context)
+        val pending = prefs.getStringSet(PENDING_PROVIDER_AUTHORITIES, emptySet()).orEmpty()
+        if (pending.isEmpty()) return
+        val scheduler = context.getSystemService(JobScheduler::class.java)
+        // Do not cancel/reset an already queued provider sync job.
+        if (scheduler.getPendingJob(PROVIDER_SYNC_JOB_ID) != null) return
+        val lastRunAt = prefs.getLong(LAST_PROVIDER_SYNC_AT, 0L)
+        val latency = ProviderSyncPolicy.latencyMs(System.currentTimeMillis(), lastRunAt)
+        val job = JobInfo.Builder(
+            PROVIDER_SYNC_JOB_ID,
+            ComponentName(context, BackgroundRefreshService::class.java),
+        )
+            .setMinimumLatency(latency)
+            .setOverrideDeadline(ProviderSyncPolicy.overrideDeadlineMs(latency))
+            .build()
+        runCatching { scheduler.schedule(job) }
+    }
 }
 
 data class BackgroundRefreshState(
